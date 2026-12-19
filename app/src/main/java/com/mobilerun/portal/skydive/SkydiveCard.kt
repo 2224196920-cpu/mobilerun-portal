@@ -8,6 +8,8 @@ import android.os.Handler
 import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.ViewGroup
 import android.widget.Toast
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -123,9 +125,41 @@ class SkydiveCard(private val activity: Activity) {
         view.speakingGroup.setOnCheckedChangeListener { _, id ->
             SkydiveState.setKeepListening(app, id == view.speakingListen.id)
         }
+        val refreshMemoryUi = {
+            val enabled = view.memoryEnabledSwitch.isChecked
+            view.memoryAutoLogSwitch.isEnabled = enabled
+            view.memoryPinnedInput.isEnabled = enabled
+            view.memoryHistoryStatus.text = activity.getString(R.string.skydive_memory_history_count, SkydiveMemory.historyCount(app))
+        }
+        view.memoryEnabledSwitch.isChecked = SkydiveMemory.isEnabled(app)
+        view.memoryAutoLogSwitch.isChecked = SkydiveMemory.isAutoLogEnabled(app)
+        view.memoryPinnedInput.setText(SkydiveMemory.pinned(app))
+        refreshMemoryUi()
+        view.memoryEnabledSwitch.setOnCheckedChangeListener { _, checked ->
+            SkydiveMemory.setEnabled(app, checked)
+            refreshMemoryUi()
+        }
+        view.memoryAutoLogSwitch.setOnCheckedChangeListener { _, checked ->
+            SkydiveMemory.setAutoLogEnabled(app, checked)
+        }
+        view.memoryPinnedInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                SkydiveMemory.setPinned(app, s?.toString().orEmpty())
+            }
+        })
+        view.memoryClearHistory.setOnClickListener {
+            SkydiveMemory.clearHistory(app)
+            refreshMemoryUi()
+            Toast.makeText(app, R.string.skydive_memory_cleared, Toast.LENGTH_SHORT).show()
+        }
         MaterialAlertDialogBuilder(activity)
             .setTitle(R.string.skydive_options)
             .setView(view.root)
+            .setOnDismissListener {
+                SkydiveMemory.setPinned(app, view.memoryPinnedInput.text?.toString().orEmpty())
+            }
             .setNeutralButton(R.string.skydive_sign_out) { _, _ ->
                 if (SkydiveState.running && supported) SkydiveService.stop(activity)
                 ChatGptAccount.signOut(app)

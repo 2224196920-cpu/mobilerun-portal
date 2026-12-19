@@ -545,8 +545,10 @@
     <string name="settings_app_language">App language</string>
     <string name="language_name_english">English</string>
     <string name="language_name_korean">Korean</string>
+    <string name="language_name_chinese">Simplified Chinese</string>
     <string name="language_english" translatable="false">English</string>
     <string name="language_korean" translatable="false">한국어</string>
+    <string name="language_chinese" translatable="false">简体中文</string>
     <string name="settings_automation">Automation</string>
     <string name="trigger_editor_battery_threshold">Battery threshold</string>
     <string name="trigger_rules_clear_all">Clear all</string>
@@ -716,4 +718,12 @@
     <string name="skydive_error_connection">Lost the connection to ChatGPT</string>
     <string name="skydive_error_share_stopped">Screen sharing stopped</string>
     <string name="skydive_error_time_limit">Skydive stopped after 30 minutes</string>
+    <string name="skydive_memory_title">Local memory</string>
+    <string name="skydive_memory_enable">Inject local memory on start</string>
+    <string name="skydive_memory_auto_log">Remember recent ChatGPT replies</string>
+    <string name="skydive_memory_pinned_hint">Fixed preferences, habits, or rules (stored only on this phone)</string>
+    <string name="skydive_memory_hint">Sent quietly once a session connects. Only ChatGPT text replies are auto-saved; raw voice audio is not stored.</string>
+    <string name="skydive_memory_history_count">Auto-saved replies: %1$d</string>
+    <string name="skydive_memory_clear">Clear history</string>
+    <string name="skydive_memory_cleared">Auto-saved memory cleared</string>
 </resources>

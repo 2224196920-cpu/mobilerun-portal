@@ -548,6 +548,7 @@
     <string name="settings_app_language">앱 언어</string>
     <string name="language_name_english">영어</string>
     <string name="language_name_korean">한국어</string>
+    <string name="language_name_chinese">중국어(간체)</string>
     <string name="settings_automation">자동화</string>
     <string name="trigger_editor_battery_threshold">배터리 기준값</string>
     <string name="trigger_rules_clear_all">모두 지우기</string>
@@ -717,4 +718,12 @@
     <string name="skydive_error_connection">ChatGPT와의 연결이 끊어졌습니다</string>
     <string name="skydive_error_share_stopped">화면 공유가 중지되었습니다</string>
     <string name="skydive_error_time_limit">30분이 지나 Skydive가 중지되었습니다</string>
+    <string name="skydive_memory_title">로컬 메모리</string>
+    <string name="skydive_memory_enable">시작 시 로컬 메모리 주입</string>
+    <string name="skydive_memory_auto_log">최근 ChatGPT 답변 자동 기억</string>
+    <string name="skydive_memory_pinned_hint">고정 선호도, 습관, 규칙(이 기기에만 저장됨)</string>
+    <string name="skydive_memory_hint">세션 연결 후 조용히 전달됩니다. ChatGPT 텍스트 답변만 자동 저장되며 음성은 저장되지 않습니다.</string>
+    <string name="skydive_memory_history_count">자동 저장된 답변: %1$d개</string>
+    <string name="skydive_memory_clear">기록 지우기</string>
+    <string name="skydive_memory_cleared">자동 저장된 메모리를 지웠습니다</string>
 </resources>

@@ -87,6 +87,7 @@ internal class SkydiveSession(
     private var created = false
     private var initialText: String? = null
     private var pending: Pending? = null
+    private val backgroundEvents = HashSet<String>()
     private var lastBatch: Long? = null
     private val previews = HashMap<String, Preview>()
     private val finished = HashSet<String>()
@@ -172,6 +173,24 @@ internal class SkydiveSession(
         return true
     }
 
+    /** Background memory/context sent quietly after connecting: never blocks typing or kills the session on timeout. */
+    fun injectContext(text: String): Boolean {
+        val t = text.trim()
+        if (closed || !created || t.isEmpty() || t.length > 8192) return false
+        val eventId = newId()
+        val submissionId = newId()
+        if (!link.send(JSONObject()
+                .put("type", "input.text.append")
+                .put("source", "typed")
+                .put("text", t)
+                .put("event_id", eventId)
+                .put("submission_id", submissionId))
+        ) return false
+        backgroundEvents += eventId
+        if (backgroundEvents.size > 64) backgroundEvents.clear()
+        return true
+    }
+
     val awaitingReceipt get() = pending != null
 
     /** The window under control changed, or the screen rotated: earlier pictures show something else. */
@@ -215,8 +234,13 @@ internal class SkydiveSession(
     }
 
     private fun onReceipt(m: JSONObject) {
+        val clientEventId = m.optString("client_event_id")
+        if (backgroundEvents.remove(clientEventId)) {
+            link.log("Memory receipt accepted")
+            return
+        }
         val p = pending ?: return
-        if (m.optString("client_event_id") != p.eventId) return
+        if (clientEventId != p.eventId) return
         val sub = m.opt("submission_id")
         if (sub != null && sub != JSONObject.NULL && sub != p.submissionId) return
         p.cancel()

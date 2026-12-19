@@ -210,6 +210,15 @@ class SkydiveService : Service() {
             update(getString(if (muted) R.string.skydive_muted else R.string.skydive_listening))
             worker.post(watch)
             worker.postDelayed({ finish(getString(R.string.skydive_error_time_limit), false, userStop = false) }, MAX_SESSION_MS)
+            val memory = SkydiveMemory.buildOpening(this@SkydiveService)
+            if (memory != null) {
+                worker.postDelayed({
+                    if (!finished && session?.awaitingReceipt == false) {
+                        val sent = session?.injectContext(memory) == true
+                        Log.d(TAG, "Memory injected: $sent (${memory.length} chars)")
+                    }
+                }, 400)
+            }
         }
 
         override fun ended(message: String?, accessDenied: Boolean) {
@@ -229,6 +238,8 @@ class SkydiveService : Service() {
         }
 
         override fun reply(text: String) {
+            val saved = SkydiveMemory.recordReply(this@SkydiveService, text)
+            if (saved) Log.d(TAG, "Memory reply saved (${text.length} chars)")
             voice?.say(text)
         }
 

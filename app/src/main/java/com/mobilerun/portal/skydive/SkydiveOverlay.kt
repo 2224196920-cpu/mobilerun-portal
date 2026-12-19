@@ -24,9 +24,9 @@ import android.widget.TextView
 import kotlin.math.roundToInt
 
 /**
- * Everything Skydive draws on screen: a pointer, the model's annotations and a non-touchable
- * status line. The floating control bar (mic/keyboard/stop) is removed so it never blocks touches.
- * Main thread only.
+ * Everything Skydive draws on screen: a compact semi-transparent pointer, the model's annotations,
+ * and a non-touchable status line. The floating control bar (mic/keyboard/stop) is removed so it
+ * never blocks touches. Main thread only.
  */
 @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.R)
 internal class SkydiveOverlay(
@@ -161,7 +161,7 @@ internal class SkydiveOverlay(
 
     fun gestureDone() = Unit
 
-    /** An arrow pointer that glides to each target and rings on press. */
+    /** A compact, semi-transparent arrow pointer (~52% size, ~35% opacity) with a subtle tap ring. */
     private class Pointer(context: Context) : View(context) {
         private val d = context.resources.displayMetrics.density
         private var x = -1f
@@ -180,16 +180,18 @@ internal class SkydiveOverlay(
             lineTo(17f, 15.5f)
             close()
         }
-        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x5AFFFFFF
+        }
         private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeJoin = Paint.Join.ROUND
-            strokeWidth = 1.6f
-            color = 0xFF111111.toInt()
+            strokeWidth = 1.1f
+            color = 0x6E111111
         }
         private val ripple = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3 * d
+            strokeWidth = 1.8f * d
             color = 0xFF3D7BFF.toInt()
         }
 
@@ -223,7 +225,7 @@ internal class SkydiveOverlay(
         private fun ring() {
             pulse?.cancel()
             pulse = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 380
+                duration = 320
                 addUpdateListener {
                     ring = it.animatedValue as Float
                     invalidate()
@@ -245,12 +247,12 @@ internal class SkydiveOverlay(
         override fun onDraw(canvas: Canvas) {
             if (!visible) return
             if (ring in 0.001f..0.999f) {
-                ripple.alpha = ((1f - ring) * 255).toInt()
-                canvas.drawCircle(x, y, (6 + 22 * ring) * d, ripple)
+                ripple.alpha = ((1f - ring) * 100).toInt()
+                canvas.drawCircle(x, y, (4 + 12 * ring) * d, ripple)
             }
             canvas.save()
             canvas.translate(x, y)
-            canvas.scale(d * 1.15f, d * 1.15f)
+            canvas.scale(d * 0.60f, d * 0.60f)
             canvas.drawPath(arrow, fill)
             canvas.drawPath(arrow, outline)
             canvas.restore()

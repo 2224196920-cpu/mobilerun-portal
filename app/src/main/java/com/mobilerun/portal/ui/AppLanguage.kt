@@ -12,12 +12,13 @@ object AppLanguage {
 
     val OPTIONS = listOf(
         Option("en", R.string.language_english, R.string.language_name_english),
+        Option("zh-CN", R.string.language_chinese, R.string.language_name_chinese),
         Option("ko", R.string.language_korean, R.string.language_name_korean),
     )
 
     fun current(): Option {
-        val tag = AppCompatDelegate.getApplicationLocales()[0]?.language
-        return OPTIONS.firstOrNull { it.tag == tag } ?: OPTIONS.first()
+        val lang = AppCompatDelegate.getApplicationLocales()[0]?.language
+        return OPTIONS.firstOrNull { it.tag == lang || it.tag.substringBefore('-') == lang } ?: OPTIONS.first()
     }
 
     fun set(tag: String) {
