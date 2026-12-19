@@ -8,7 +8,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -22,12 +21,11 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.mobilerun.portal.R
 import kotlin.math.roundToInt
 
 /**
- * Everything Skydive draws on screen: a pointer, the model's annotations, a status line and a small
- * control bar. Only the control bar takes touches, and it steps aside when the model touches under it.
+ * Everything Skydive draws on screen: a pointer, the model's annotations and a non-touchable
+ * status line. The floating control bar (mic/keyboard/stop) is removed so it never blocks touches.
  * Main thread only.
  */
 @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.R)
@@ -70,15 +68,12 @@ internal class SkydiveOverlay(
     }
     private var persistent: String? = null
     private val bannerDone = Runnable { showStatus(persistent) }
-    private val bar = ControlBar(service)
     private val dock = LinearLayout(service).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
-        addView(status, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
-        addView(bar, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        addView(status, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
     }
     private var dockParams: WindowManager.LayoutParams? = null
-    private val restoreDock = Runnable { setDockTouchable(true) }
 
     fun nudge() {
         if (layer.parent == null) return
@@ -102,7 +97,7 @@ internal class SkydiveOverlay(
         if (layer.parent != null) return
         wm.addView(layer, params(MATCH_PARENT, MATCH_PARENT,
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON))
-        val p = params(WRAP_CONTENT, WRAP_CONTENT, 0).apply {
+        val p = params(WRAP_CONTENT, WRAP_CONTENT, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = navInset + dp(12)
             title = "Skydive"
@@ -117,7 +112,6 @@ internal class SkydiveOverlay(
 
     fun close() {
         closed = true
-        main.removeCallbacks(restoreDock)
         main.removeCallbacks(bannerDone)
         pointer.stop()
         if (layer.parent != null) wm.removeViewImmediate(layer)
@@ -131,7 +125,7 @@ internal class SkydiveOverlay(
         if (!main.hasCallbacks(bannerDone)) showStatus(text)
     }
 
-    /** A message from ChatGPT, shown for a while above the controls. */
+    /** A message from ChatGPT, shown for a while above the bottom edge. */
     fun banner(text: String) {
         main.removeCallbacks(bannerDone)
         showStatus(text)
@@ -143,13 +137,13 @@ internal class SkydiveOverlay(
         status.visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
     }
 
-    fun setMic(available: Boolean, muted: Boolean) = bar.setMic(available, muted)
+    fun setMic(available: Boolean, muted: Boolean) = Unit
 
     fun movePointer(x: Float, y: Float, press: Boolean = false) = pointer.moveTo(x, y, press)
 
     fun hidePointer() = pointer.hide()
 
-    /** Keep the dock above the keyboard, or above the navigation bar when there is none. */
+    /** Keep the status line above the keyboard, or above the navigation bar when there is none. */
     fun keyboardTop(top: Int?) {
         val p = dockParams ?: return
         val screen = wm.maximumWindowMetrics.bounds.height()
@@ -160,37 +154,12 @@ internal class SkydiveOverlay(
         wm.updateViewLayout(dock, p)
     }
 
-    /**
-     * Touches injected by the accessibility service land on the topmost window. When one is aimed at
-     * the dock, make the dock untouchable for the length of the gesture so the app below receives it.
-     */
+    /** With the bottom control bar removed, the dock is permanently untouchable so touches pass through. */
     fun clearWay(x: Float, y: Float, x2: Float = x, y2: Float = y, then: (open: Boolean) -> Unit) {
-        if (closed) return then(false)
-        main.removeCallbacks(restoreDock)
-        if (dock.parent == null || !dock.isShown) return then(true)
-        val at = IntArray(2).also(dock::getLocationOnScreen)
-        val m = dp(6)
-        val area = Box((at[0] - m).toFloat(), (at[1] - m).toFloat(), (at[0] + dock.width + m).toFloat(), (at[1] + dock.height + m).toFloat())
-        if (!Geometry.pathEntersBox(floatArrayOf(x, y, x2, y2), 0f, area)) return then(true)
-        setDockTouchable(false)
-        main.postDelayed({ then(!closed) }, 50)
+        then(!closed)
     }
 
-    fun gestureDone() {
-        main.removeCallbacks(restoreDock)
-        main.postDelayed(restoreDock, 500)
-    }
-
-    private fun setDockTouchable(touchable: Boolean) {
-        val p = dockParams ?: return
-        val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        val next = if (touchable) p.flags and flag.inv() else p.flags or flag
-        if (next != p.flags) {
-            p.flags = next
-            wm.updateViewLayout(dock, p)
-        }
-        dock.animate().alpha(if (touchable) 1f else 0.3f).setDuration(120).start()
-    }
+    fun gestureDone() = Unit
 
     /** An arrow pointer that glides to each target and rings on press. */
     private class Pointer(context: Context) : View(context) {
@@ -285,93 +254,6 @@ internal class SkydiveOverlay(
             canvas.drawPath(arrow, fill)
             canvas.drawPath(arrow, outline)
             canvas.restore()
-        }
-    }
-
-    private inner class ControlBar(context: Context) : LinearLayout(context) {
-        private val mic = Glyph(context, Glyph.MIC) { onToggleMic() }
-        private val keys = Glyph(context, Glyph.KEYBOARD) { onType() }
-        private val stop = Glyph(context, Glyph.STOP) { onStop() }
-
-        init {
-            orientation = HORIZONTAL
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(30).toFloat()
-                setColor(0xF2121216.toInt())
-                setStroke(dp(1), 0x33FFFFFF)
-            }
-            elevation = dp(8).toFloat()
-            for (g in listOf(mic, keys, stop)) addView(g, LayoutParams(dp(46), dp(46)).apply { setMargins(dp(3), 0, dp(3), 0) })
-            mic.contentDescription = context.getString(R.string.skydive_mute)
-            keys.contentDescription = context.getString(R.string.skydive_type)
-            stop.contentDescription = context.getString(R.string.skydive_stop)
-        }
-
-        fun setMic(available: Boolean, muted: Boolean) {
-            mic.visibility = if (available) View.VISIBLE else View.GONE
-            mic.shape = if (muted) Glyph.MIC_OFF else Glyph.MIC
-            mic.contentDescription = context.getString(if (muted) R.string.skydive_unmute else R.string.skydive_mute)
-            mic.invalidate()
-        }
-    }
-
-    /** A round button that paints its own symbol. */
-    private class Glyph(context: Context, var shape: Int, click: () -> Unit) : View(context) {
-        companion object {
-            const val MIC = 0
-            const val MIC_OFF = 1
-            const val KEYBOARD = 2
-            const val STOP = 3
-        }
-
-        private val d = context.resources.displayMetrics.density
-        private val disc = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            strokeCap = Paint.Cap.ROUND
-            strokeWidth = 2.2f * d
-        }
-        private val r = RectF()
-
-        init {
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { click() }
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val cx = width / 2f
-            val cy = height / 2f
-            disc.color = if (shape == STOP) 0xFFE5484D.toInt() else 0x26FFFFFF
-            canvas.drawCircle(cx, cy, minOf(cx, cy), disc)
-            when (shape) {
-                MIC, MIC_OFF -> {
-                    ink.style = Paint.Style.FILL
-                    r.set(cx - 4 * d, cy - 10 * d, cx + 4 * d, cy + 3 * d)
-                    canvas.drawRoundRect(r, 4 * d, 4 * d, ink)
-                    ink.style = Paint.Style.STROKE
-                    r.set(cx - 7.5f * d, cy - 6 * d, cx + 7.5f * d, cy + 6.5f * d)
-                    canvas.drawArc(r, 0f, 180f, false, ink)
-                    canvas.drawLine(cx, cy + 6.5f * d, cx, cy + 10 * d, ink)
-                    if (shape == MIC_OFF) canvas.drawLine(cx - 9 * d, cy - 10 * d, cx + 9 * d, cy + 10 * d, ink)
-                }
-                KEYBOARD -> {
-                    ink.style = Paint.Style.STROKE
-                    r.set(cx - 11 * d, cy - 7 * d, cx + 11 * d, cy + 7 * d)
-                    canvas.drawRoundRect(r, 3 * d, 3 * d, ink)
-                    ink.style = Paint.Style.FILL
-                    for (row in 0..1) for (col in 0..3) {
-                        canvas.drawCircle(cx - 6.3f * d + col * 4.2f * d, cy - 2.5f * d + row * 4 * d, 1.1f * d, ink)
-                    }
-                    canvas.drawLine(cx - 5 * d, cy + 4.3f * d, cx + 5 * d, cy + 4.3f * d, ink.apply { style = Paint.Style.STROKE })
-                }
-                STOP -> {
-                    ink.style = Paint.Style.FILL
-                    r.set(cx - 6 * d, cy - 6 * d, cx + 6 * d, cy + 6 * d)
-                    canvas.drawRoundRect(r, 2 * d, 2 * d, ink)
-                }
-            }
         }
     }
 }
