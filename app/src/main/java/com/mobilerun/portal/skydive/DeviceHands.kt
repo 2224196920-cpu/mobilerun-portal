@@ -41,6 +41,16 @@ internal class DeviceHands(
     private fun clampX(x: Float) = x.coerceIn(0f, width - 1f)
     private fun clampY(y: Float) = y.coerceIn(0f, height - 1f)
 
+    private fun currentAppName(): String {
+        val pkg = runCatching { service.rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        return SkydiveMemory.appLabel(service, pkg)
+    }
+
+    private fun traceDone(done: (Outcome) -> Unit, summary: () -> String): (Outcome) -> Unit = { o ->
+        if (o == Outcome.DONE) runCatching { SkydiveMemory.recordAction(service, summary()) }
+        done(o)
+    }
+
     /** Never act on Portal itself, permission or install screens, or a locked phone. */
     override fun canControl(): Boolean {
         if (keyguard?.isKeyguardLocked == true) return false
@@ -107,7 +117,10 @@ internal class DeviceHands(
         val cx = clampX(x)
         val cy = clampY(y)
         val s = GestureDescription.StrokeDescription(Path().apply { moveTo(cx, cy) }, 0, holdMs)
-        dispatch(GestureDescription.Builder().addStroke(s).build(), floatArrayOf(cx, cy), done = done)
+        val w = width; val h = height
+        val verb = if (holdMs >= 400) "长按" else "点击"
+        dispatch(GestureDescription.Builder().addStroke(s).build(), floatArrayOf(cx, cy),
+            done = traceDone(done) { "在[${currentAppName()}]${verb}(${SkydiveMemory.pct(cx, w)}%,${SkydiveMemory.pct(cy, h)}%)" })
     }
 
     override fun touchDown(x: Float, y: Float, done: (Outcome) -> Unit) {
@@ -176,7 +189,10 @@ internal class DeviceHands(
         val ms = (hypot(ex - sx, ey - sy) / 2.5f).toLong().coerceIn(180, 600)
         val move = GestureDescription.StrokeDescription(line(sx, sy, ex, ey), 0, ms, true)
         val settle = move.continueStroke(line(ex, ey, ex, ey), 0, 160, false)
-        val reply = back(done)
+        val w = width; val h = height
+        val reply = back(traceDone(done) {
+            "在[${currentAppName()}]滑动(${SkydiveMemory.pct(sx, w)}%,${SkydiveMemory.pct(sy, h)}%→${SkydiveMemory.pct(ex, w)}%,${SkydiveMemory.pct(ey, h)}%)"
+        })
         val path = floatArrayOf(sx, sy, ex, ey)
         // The lift is chained on the main thread, so it still happens if the session ends mid-swipe.
         inject(GestureDescription.Builder().addStroke(move).build(), path, lifting = false) { outcome ->
@@ -192,7 +208,11 @@ internal class DeviceHands(
         val at = turn.get()
         main.post {
             val o = if (!mayAct(at)) Outcome.REFUSED else runCatching { typist.type(text) }.getOrDefault(Outcome.REFUSED)
-            session.post { done(o) }
+            val app = if (o == Outcome.DONE) currentAppName() else ""
+            session.post {
+                if (o == Outcome.DONE) runCatching { SkydiveMemory.recordAction(service, "在[$app]输入文字(${text.length}字)") }
+                done(o)
+            }
         }
     }
 
@@ -200,8 +220,12 @@ internal class DeviceHands(
         val at = turn.get()
         main.post {
             val o = if (!mayAct(at)) Outcome.REFUSED else runCatching { typist.key(chord) }.getOrDefault(Outcome.REFUSED)
+            val app = if (o == Outcome.DONE) currentAppName() else ""
             // Let the app apply the key before the next picture counts as fresh.
-            session.postDelayed({ done(o) }, if (o == Outcome.DONE) 30 else 0)
+            session.postDelayed({
+                if (o == Outcome.DONE) runCatching { SkydiveMemory.recordAction(service, "在[$app]按键(${chord.key})") }
+                done(o)
+            }, if (o == Outcome.DONE) 30 else 0)
         }
     }
 

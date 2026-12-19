@@ -313,7 +313,10 @@ class SkydiveService : Service() {
             main.post { overlay?.keyboardTop(keyboardTop) }
             val pkg = windows.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.root?.packageName?.toString()
             if (pkg != null && pkg != packageName) {
-                if (foregroundPkg != null && pkg != foregroundPkg) s.windowChanged()
+                if (foregroundPkg != null && pkg != foregroundPkg) {
+                    s.windowChanged()
+                    SkydiveMemory.recordAppSwitch(this@SkydiveService, foregroundPkg, pkg)
+                }
                 foregroundPkg = pkg
             }
             worker.postDelayed(this, 150)

@@ -127,17 +127,32 @@ class SkydiveCard(private val activity: Activity) {
         }
         val refreshMemoryUi = {
             val enabled = view.memoryEnabledSwitch.isChecked
+            view.memoryAppsSwitch.isEnabled = enabled
+            view.memoryActionsSwitch.isEnabled = enabled
             view.memoryAutoLogSwitch.isEnabled = enabled
             view.memoryPinnedInput.isEnabled = enabled
-            view.memoryHistoryStatus.text = activity.getString(R.string.skydive_memory_history_count, SkydiveMemory.historyCount(app))
+            view.memoryHistoryStatus.text = activity.getString(
+                R.string.skydive_memory_history_count,
+                SkydiveMemory.replyCount(app),
+                SkydiveMemory.actionCount(app),
+                SkydiveMemory.launcherApps(app).size,
+            )
         }
         view.memoryEnabledSwitch.isChecked = SkydiveMemory.isEnabled(app)
+        view.memoryAppsSwitch.isChecked = SkydiveMemory.isAppsEnabled(app)
+        view.memoryActionsSwitch.isChecked = SkydiveMemory.isActionsEnabled(app)
         view.memoryAutoLogSwitch.isChecked = SkydiveMemory.isAutoLogEnabled(app)
         view.memoryPinnedInput.setText(SkydiveMemory.pinned(app))
         refreshMemoryUi()
         view.memoryEnabledSwitch.setOnCheckedChangeListener { _, checked ->
             SkydiveMemory.setEnabled(app, checked)
             refreshMemoryUi()
+        }
+        view.memoryAppsSwitch.setOnCheckedChangeListener { _, checked ->
+            SkydiveMemory.setAppsEnabled(app, checked)
+        }
+        view.memoryActionsSwitch.setOnCheckedChangeListener { _, checked ->
+            SkydiveMemory.setActionsEnabled(app, checked)
         }
         view.memoryAutoLogSwitch.setOnCheckedChangeListener { _, checked ->
             SkydiveMemory.setAutoLogEnabled(app, checked)

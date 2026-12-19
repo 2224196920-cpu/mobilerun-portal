@@ -722,8 +722,10 @@
     <string name="skydive_memory_enable">Inject local memory on start</string>
     <string name="skydive_memory_auto_log">Remember recent ChatGPT replies</string>
     <string name="skydive_memory_pinned_hint">Fixed preferences, habits, or rules (stored only on this phone)</string>
-    <string name="skydive_memory_hint">Sent quietly once a session connects. Only ChatGPT text replies are auto-saved; raw voice audio is not stored.</string>
-    <string name="skydive_memory_history_count">Auto-saved replies: %1$d</string>
+    <string name="skydive_memory_hint">Stored strictly on this phone and sent quietly on start. Raw typed text, passwords, and voice audio are never stored.</string>
+    <string name="skydive_memory_history_count">Replies %1$d · Actions %2$d · Apps %3$d</string>
     <string name="skydive_memory_clear">Clear history</string>
     <string name="skydive_memory_cleared">Auto-saved memory cleared</string>
+    <string name="skydive_memory_include_apps">Include installed app list</string>
+    <string name="skydive_memory_include_actions">Record app switches &amp; actions</string>
 </resources>

@@ -692,8 +692,10 @@
     <string name="skydive_memory_enable">启动时注入本地记忆</string>
     <string name="skydive_memory_auto_log">自动记住最近的 ChatGPT 回复</string>
     <string name="skydive_memory_pinned_hint">固定偏好、习惯或规则（仅保存在本机）</string>
-    <string name="skydive_memory_hint">会话连接后静默发给 ChatGPT。仅自动记录文字回复，不会保存语音录音。</string>
-    <string name="skydive_memory_history_count">已自动记录回复：%1$d 条</string>
+    <string name="skydive_memory_hint">仅保存在本机，连接后静默发送（不写入 ChatGPT 账号记忆）。不会保存输入明文、密码或语音录音。</string>
+    <string name="skydive_memory_history_count">已记录：回复 %1$d 条 · 轨迹 %2$d 条 · APP %3$d 个</string>
     <string name="skydive_memory_clear">清空记录</string>
     <string name="skydive_memory_cleared">已清空自动记录的记忆</string>
+    <string name="skydive_memory_include_apps">自动附带手机已装 APP 清单</string>
+    <string name="skydive_memory_include_actions">自动记录操作轨迹与 APP 切换</string>
 </resources>

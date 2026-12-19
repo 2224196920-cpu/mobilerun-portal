@@ -90,6 +90,18 @@
             android:text="@string/skydive_memory_enable" />
 
         <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/memoryAppsSwitch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/skydive_memory_include_apps" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/memoryActionsSwitch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/skydive_memory_include_actions" />
+
+        <androidx.appcompat.widget.SwitchCompat
             android:id="@+id/memoryAutoLogSwitch"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
