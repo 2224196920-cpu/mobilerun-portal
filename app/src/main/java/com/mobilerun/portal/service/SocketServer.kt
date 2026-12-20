@@ -67,7 +67,7 @@ class SocketServer(
                 java.util.concurrent.ArrayBlockingQueue(HANDLER_QUEUE_CAPACITY),
                 java.util.concurrent.ThreadPoolExecutor.AbortPolicy(),
             )
-            serverSocket = ServerSocket(port).apply { soTimeout = ACCEPT_TIMEOUT_MS }
+            serverSocket = ServerSocket(port, 50, java.net.InetAddress.getByName("127.0.0.1")).apply { soTimeout = ACCEPT_TIMEOUT_MS }
             isRunning.set(true)
 
             // Accept on a DEDICATED thread, never on the handler pool, so handlers

@@ -29,17 +29,17 @@ import kotlin.concurrent.thread
 import android.speech.tts.TextToSpeech as SystemTts
 
 /**
- * Reads ChatGPT's replies aloud on its own thread: Phonon on the phone once its model is here, the
- * system voice until then. [speaking] turns true before a run of replies and false after it, so the
- * microphone can rest meanwhile and ChatGPT doesn't hear itself.
+ * Reads ChatGPT's replies aloud on its own thread with user-configurable voice, rate, pitch,
+ * and on/off toggle (v1.0.4). Note: OpenAI's live cloud call voice streams separately over WebRTC.
  */
 @RequiresApi(Build.VERSION_CODES.R)
 internal class SkydiveVoice(context: Context, private val speaking: (Boolean) -> Unit) {
+    data class VoiceOption(val id: String, val label: String)
+
     private val app = context.applicationContext
     private val replies = SpokenReplies()
     private val lock = Object()
     private val audio = app.getSystemService(AudioManager::class.java)
-    // Played as call audio, like ChatGPT's own voice: same route and volume, set by the volume keys.
     private val attributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -60,11 +60,11 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
     }
 
     fun say(text: String) {
+        if (!SkydiveState.ttsEnabled(app)) return
         if (closed || !replies.offer(text, System.nanoTime())) return
         synchronized(lock) { lock.notifyAll() }
     }
 
-    /** ChatGPT moved on to a new request: stop the reply being read and drop the ones waiting. */
     fun hush() {
         if (closed) return
         replies.clear()
@@ -73,28 +73,26 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
         system?.let { runCatching { it.stop() } }
     }
 
-    /** Stops talking at once; the voices are let go on the voice thread. */
     fun close() {
         closed = true
         replies.clear()
         stream?.cancel()
         track?.let { runCatching { it.pause(); it.flush() } }
-        system?.let { runCatching { it.stop() } }
+        system?.let { runCatching { it.stop(); it.shutdown() } }
         synchronized(lock) { lock.notifyAll() }
     }
 
     private fun run() {
-        // Synthesis has to keep ahead of playback even while a game loads the CPU.
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         try {
             loadPhonon()
             while (!closed) {
                 var reply = awaitNext() ?: break
+                if (!SkydiveState.ttsEnabled(app)) continue
                 speaking(true)
                 audio?.requestAudioFocus(focus)
-                while (!closed) {
+                while (!closed && SkydiveState.ttsEnabled(app)) {
                     speak(reply)
-                    // A short pause lets the room go quiet before the microphone listens again.
                     reply = replies.next() ?: run { Thread.sleep(TAIL_MS); replies.next() } ?: break
                 }
                 audio?.abandonAudioFocusRequest(focus)
@@ -120,22 +118,25 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
         return null
     }
 
-    /** Says [reply] unless a hush made it stale, even one that came after it was taken from the queue. */
     private fun speak(reply: SpokenReplies.Reply) {
         val text = reply.text
         val turn = reply.generation
-        loadPhonon()
-        val p = phonon
+        val preferredVoice = SkydiveState.ttsVoiceName(app)
         val language = languageOf(text)
-        // Phonon only speaks English; anything else goes to the system voice.
-        if (p != null && ReplyLanguage.forPhonon(language, text)) {
-            val ok = runCatching { speakPhonon(p, text, turn) }
-                .onFailure { if (live(turn)) Log.w(TAG, "Phonon failed: ${it.message}") }
-                .isSuccess
-            if (!ok && live(turn)) speakSystem(text, language, turn)
-        } else {
-            speakSystem(text, language, turn)
+        // If user explicitly picked a system voice, always use system TTS so their voice choice is respected!
+        if (preferredVoice.isEmpty()) {
+            loadPhonon()
+            val p = phonon
+            if (p != null && ReplyLanguage.forPhonon(language, text)) {
+                val ok = runCatching { speakPhonon(p, text, turn) }
+                    .onFailure { if (live(turn)) Log.w(TAG, "Phonon failed: ${it.message}") }
+                    .isSuccess
+                if (!ok && live(turn)) speakSystem(text, language, turn)
+                if (!closed && replies.generation != turn) Log.d(TAG, "Stopped: ChatGPT moved on")
+                return
+            }
         }
+        speakSystem(text, language, turn)
         if (!closed && replies.generation != turn) Log.d(TAG, "Stopped: ChatGPT moved on")
     }
 
@@ -152,7 +153,6 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
             val cache = File(app.cacheDir, "phonon").apply { mkdirs() }
             TextToSpeech.create(TextToSpeechOptions(base, PhononModel.VOICE, "en-US", 1.0f, 0, cache.absolutePath))
         } catch (e: Throwable) {
-            // Also the missing native library on phones that aren't arm64.
             phononFailed = true
             Log.w(TAG, "Phonon unavailable: ${e.message}")
             null
@@ -185,14 +185,13 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
             }
             out?.let { t ->
                 drain(t, frames, turn)
-                if (live(turn)) Log.d(TAG, "Phonon: ${frames * 1000 / t.sampleRate} ms of speech, synthesis $synthMs ms, underruns ${t.underrunCount}")
+                if (live(turn)) Log.d(TAG, "Phonon: ${frames * 1000 / t.sampleRate} ms of speech, synthesis $synthMs ms")
             }
         } finally {
             stream = null
             runCatching { s.close() }
             out?.let {
                 track = null
-                // stop() would still play what is buffered.
                 if (!live(turn)) runCatching { it.pause(); it.flush() }
                 runCatching { it.stop() }
                 it.release()
@@ -202,8 +201,6 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
 
     private fun newTrack(rate: Int): AudioTrack {
         val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
-        // A streaming track only starts once its buffer is full. From Android 12 the start point can be set
-        // apart, so the buffer can hold two seconds of speech and absorb stalls in synthesis.
         val roomy = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val track = AudioTrack.Builder()
             .setAudioAttributes(attributes)
@@ -219,7 +216,6 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
         return track
     }
 
-    /** Waits until everything written has been heard, or the reply is cut. */
     private fun drain(t: AudioTrack, frames: Long, turn: Int) {
         val deadline = SystemClock.elapsedRealtime() + frames * 1000 / t.sampleRate + 1_000
         while (live(turn) && t.playbackHeadPosition.toLong() < frames && SystemClock.elapsedRealtime() < deadline) {
@@ -230,24 +226,23 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
     private fun speakSystem(text: String, language: Locale?, turn: Int) {
         if (systemFailed) return
         val tts = system ?: openSystem() ?: return
-        useLanguage(tts, language)
+        applyUserVoice(tts, language, SkydiveState.ttsVoiceName(app))
+        tts.setSpeechRate(SkydiveState.ttsRate(app))
+        tts.setPitch(SkydiveState.ttsPitch(app))
         val done = CountDownLatch(1)
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) = Unit
             override fun onDone(utteranceId: String?) = done.countDown()
             override fun onStop(utteranceId: String?, interrupted: Boolean) = done.countDown()
             override fun onError(utteranceId: String?, errorCode: Int) = done.countDown()
-
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) = done.countDown()
         })
         if (!live(turn) || tts.speak(text, SystemTts.QUEUE_FLUSH, null, UUID.randomUUID().toString()) != SystemTts.SUCCESS) return
         if (!live(turn)) tts.stop()
-        // Speech runs near 15 characters a second; this only guards against a lost callback.
         done.await(5_000L + text.length * 150L, TimeUnit.MILLISECONDS)
     }
 
-    /** Android's on-device guess at the reply's language. */
     private fun languageOf(text: String): Locale? {
         val guesses = runCatching {
             val classifier = app.getSystemService(TextClassificationManager::class.java)?.textClassifier
@@ -257,16 +252,6 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
             }
         }.getOrDefault(emptyList())
         return ReplyLanguage.pick(guesses, text)
-    }
-
-    /** Reads in the reply's language when the engine has it, else in the engine's default voice. */
-    private fun useLanguage(tts: SystemTts, language: Locale?) {
-        if (language != null && tts.isLanguageAvailable(language) >= SystemTts.LANG_AVAILABLE) {
-            tts.setLanguage(language)
-            Log.d(TAG, "System voice in ${language.toLanguageTag()}")
-        } else {
-            tts.defaultVoice?.let { tts.voice = it }
-        }
     }
 
     private fun openSystem(): SystemTts? {
@@ -293,8 +278,99 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
         return tts
     }
 
-    private companion object {
-        const val TAG = "SkydiveVoice"
-        const val TAIL_MS = 300L
+    companion object {
+        private const val TAG = "SkydiveVoice"
+        private const val TAIL_MS = 300L
+
+        private fun applyUserVoice(tts: SystemTts, language: Locale?, chosenName: String) {
+            if (chosenName.isNotEmpty()) {
+                val chosen = runCatching { tts.voices?.firstOrNull { it.name == chosenName } }.getOrNull()
+                if (chosen != null) {
+                    tts.voice = chosen
+                    Log.d(TAG, "System voice chosen=${chosen.name} (${chosen.locale.toLanguageTag()})")
+                    return
+                }
+            }
+            if (language != null && tts.isLanguageAvailable(language) >= SystemTts.LANG_AVAILABLE) {
+                tts.setLanguage(language)
+                Log.d(TAG, "System voice auto=${language.toLanguageTag()}")
+            } else {
+                tts.defaultVoice?.let { tts.voice = it }
+            }
+        }
+
+        /** Enumerates installed TTS voices on background thread (Chinese & English prioritized). */
+        fun listSystemVoicesAsync(context: Context, onReady: (List<VoiceOption>) -> Unit) {
+            val app = context.applicationContext
+            thread(name = "ListVoices", isDaemon = true) {
+                val options = mutableListOf(VoiceOption("", "自动（跟随回复语言）"))
+                var tts: SystemTts? = null
+                try {
+                    val latch = CountDownLatch(1)
+                    var ok = false
+                    tts = SystemTts(app) { s -> ok = s == SystemTts.SUCCESS; latch.countDown() }
+                    if (latch.await(5, TimeUnit.SECONDS) && ok) {
+                        val all = runCatching { tts?.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+                        val sorted = all
+                            .filter { it.locale != null }
+                            .sortedWith(
+                                compareBy<android.speech.tts.Voice>(
+                                    { v ->
+                                        when (v.locale.language) {
+                                            "zh" -> 0
+                                            "en" -> 1
+                                            else -> 2
+                                        }
+                                    },
+                                    { it.isNetworkConnectionRequired },
+                                    { it.locale.toLanguageTag() },
+                                    { it.name },
+                                ),
+                            )
+                        for (v in sorted.take(40)) {
+                            val tag = if (v.isNetworkConnectionRequired) "在线" else "本地"
+                            val display = "${v.locale.displayName} · ${v.name.substringAfterLast('-')} [$tag]"
+                            options += VoiceOption(v.name, display)
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { tts?.stop(); tts?.shutdown() }
+                }
+                onReady(options)
+            }
+        }
+
+        /** Plays a short sample using the currently selected local voice, rate, and pitch. */
+        fun previewVoiceAsync(context: Context, sampleText: String) {
+            val app = context.applicationContext
+            thread(name = "PreviewVoice", isDaemon = true) {
+                var tts: SystemTts? = null
+                try {
+                    val latch = CountDownLatch(1)
+                    var ok = false
+                    tts = SystemTts(app) { s -> ok = s == SystemTts.SUCCESS; latch.countDown() }
+                    if (latch.await(5, TimeUnit.SECONDS) && ok) {
+                        val done = CountDownLatch(1)
+                        tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(id: String?) = Unit
+                            override fun onDone(id: String?) = done.countDown()
+                            override fun onStop(id: String?, interrupted: Boolean) = done.countDown()
+                            override fun onError(id: String?, errorCode: Int) = done.countDown()
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(id: String?) = done.countDown()
+                        })
+                        applyUserVoice(tts, Locale.SIMPLIFIED_CHINESE, SkydiveState.ttsVoiceName(app))
+                        tts.setSpeechRate(SkydiveState.ttsRate(app))
+                        tts.setPitch(SkydiveState.ttsPitch(app))
+                        tts.speak(sampleText, SystemTts.QUEUE_FLUSH, null, "preview")
+                        done.await(8, TimeUnit.SECONDS)
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { tts?.stop(); tts?.shutdown() }
+                }
+            }
+        }
     }
 }

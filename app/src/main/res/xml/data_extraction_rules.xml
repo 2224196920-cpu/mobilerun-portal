@@ -1,27 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-   Data extraction rules for API 31+.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
--->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- Exclude device_id from backup to ensure unique IDs per device/emulator -->
         <exclude domain="sharedpref" path="mobilerun_device.xml"/>
         <exclude domain="sharedpref" path="mobilerun_secrets.xml"/>
         <exclude domain="sharedpref" path="mobilerun_sms.xml"/>
         <exclude domain="sharedpref" path="mobilerun_audio.xml"/>
         <exclude domain="sharedpref" path="mobilerun_chatgpt_account.xml"/>
+        <exclude domain="sharedpref" path="mobilerun_skydive.xml"/>
+        <exclude domain="file" path="skydive_memory_log.jsonl"/>
         <exclude domain="database" path="mobilerun_sms.db"/>
         <exclude domain="database" path="mobilerun_sms.db-wal"/>
         <exclude domain="database" path="mobilerun_sms.db-shm"/>
     </cloud-backup>
     <device-transfer>
-        <!-- Exclude device_id from device transfer to ensure unique IDs -->
         <exclude domain="sharedpref" path="mobilerun_device.xml"/>
         <exclude domain="sharedpref" path="mobilerun_secrets.xml"/>
         <exclude domain="sharedpref" path="mobilerun_sms.xml"/>
         <exclude domain="sharedpref" path="mobilerun_audio.xml"/>
         <exclude domain="sharedpref" path="mobilerun_chatgpt_account.xml"/>
+        <exclude domain="sharedpref" path="mobilerun_skydive.xml"/>
+        <exclude domain="file" path="skydive_memory_log.jsonl"/>
         <exclude domain="database" path="mobilerun_sms.db"/>
         <exclude domain="database" path="mobilerun_sms.db-wal"/>
         <exclude domain="database" path="mobilerun_sms.db-shm"/>

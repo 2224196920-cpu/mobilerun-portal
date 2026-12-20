@@ -21,7 +21,7 @@ class PortalWebSocketServer(
     private val actionDispatcher: ActionDispatcher,
     private val configManager: ConfigManager,
     private val onServerStarted: (() -> Unit)? = null,
-) : WebSocketServer(InetSocketAddress(port)) {
+) : WebSocketServer(InetSocketAddress("127.0.0.1", port)) {
 
     companion object {
         private const val TAG = "PortalWSServer"

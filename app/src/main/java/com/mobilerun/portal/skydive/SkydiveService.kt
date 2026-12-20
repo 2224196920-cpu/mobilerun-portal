@@ -210,14 +210,19 @@ class SkydiveService : Service() {
             update(getString(if (muted) R.string.skydive_muted else R.string.skydive_listening))
             worker.post(watch)
             worker.postDelayed({ finish(getString(R.string.skydive_error_time_limit), false, userStop = false) }, MAX_SESSION_MS)
-            val memory = SkydiveMemory.buildOpening(this@SkydiveService)
-            if (memory != null) {
+            SkydiveMemory.beginSession()
+            val built = SkydiveMemory.buildOpeningWithStats(this@SkydiveService)
+            if (built != null) {
+                val (memory, stats) = built
                 worker.postDelayed({
                     if (!finished && session?.awaitingReceipt == false) {
                         val sent = session?.injectContext(memory) == true
-                        Log.d(TAG, "Memory injected: $sent (${memory.length} chars)")
+                        if (sent) SkydiveMemory.markInjected(this@SkydiveService, memory.length, stats)
+                        Log.i(TAG, "Memory injected=$sent chars=${memory.length} stats=$stats")
                     }
                 }, 400)
+            } else {
+                Log.i(TAG, "Memory skipped (disabled or empty)")
             }
         }
 
@@ -368,6 +373,7 @@ class SkydiveService : Service() {
         worker.removeCallbacksAndMessages(null)
         // That may have dropped onDestroy's quit: the thread must still end.
         if (destroyed) thread.quitSafely()
+        runCatching { SkydiveMemory.endSession(this) }
         if (userStop) session?.stop() else session?.end(null, false)
         voice?.close()
         voice = null

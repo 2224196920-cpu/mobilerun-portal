@@ -10,73 +10,134 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Expanded on-device memory for Skydive (strictly local to this phone; never written to ChatGPT account memory):
- * 1) User-pinned preferences/rules
- * 2) Installed launcher apps list
- * 3) Recent operation trace & app switches (never stores raw typed text/passwords)
- * 4) Recent ChatGPT text replies
- * Also keeps a rolling local JSONL archive (up to 500 entries) under app-private files/.
+ * Encrypted, categorized, approval-gated, multi-session local memory store for Skydive.
+ * - All data stays strictly on this phone inside [SkydiveVault] (AES-256-GCM, AndroidKeyStore).
+ * - One-time migrates & wipes old plaintext prefs (`memory_pinned`, `memory_history_json`, `memory_actions_json`)
+ *   and `files/skydive_memory_log.jsonl`, splitting old logs into dated multi-session records!
+ * - New auto-captured replies & session summaries enter a pending approval queue by default.
  */
 internal object SkydiveMemory {
     private const val PREFS = "mobilerun_skydive"
-    private const val ARCHIVE_FILE = "skydive_memory_log.jsonl"
+    private const val LEGACY_ARCHIVE = "skydive_memory_log.jsonl"
+    private const val LEGACY_PINNED = "memory_pinned"
+    private const val LEGACY_REPLIES = "memory_history_json"
+    private const val LEGACY_ACTIONS = "memory_actions_json"
 
-    private const val KEY_ENABLED = "memory_enabled"
-    private const val KEY_PINNED = "memory_pinned"
-    private const val KEY_AUTO_LOG = "memory_auto_log"
-    private const val KEY_INCLUDE_APPS = "memory_include_apps"
-    private const val KEY_INCLUDE_ACTIONS = "memory_include_actions"
-    private const val KEY_REPLIES = "memory_history_json"
-    private const val KEY_ACTIONS = "memory_actions_json"
+    // Categories
+    const val CAT_PREF = "pref"
+    const val CAT_APP = "app"
+    const val CAT_WORKFLOW = "workflow"
+    const val CAT_NOTE = "note"
+    const val CAT_SESSION = "session"
+    const val CAT_REPLY = "reply"
 
-    const val MAX_PINNED_CHARS = 2500
-    const val MAX_APPS_CHARS = 2200
-    const val MAX_ENTRY_CHARS = 180
-    const val MAX_ACTION_CHARS = 120
-    const val MAX_REPLY_ITEMS = 12
-    const val MAX_REPLY_CHARS = 1200
-    const val MAX_ACTION_ITEMS = 30
-    const val MAX_ACTION_CHARS_TOTAL = 1700
+    val CATEGORIES = listOf(CAT_PREF, CAT_APP, CAT_WORKFLOW, CAT_NOTE, CAT_SESSION, CAT_REPLY)
+
+    const val MAX_ITEM_CHARS = 800
+    const val MAX_PENDING_ITEMS = 60
+    const val MAX_SESSION_ITEMS = 30
+    const val MAX_ACTION_ITEMS = 80
     const val MAX_PROMPT_CHARS = 7600
-    const val MAX_ARCHIVE_ITEMS = 500
-
+    private const val BUDGET_APPROVED = 2800
+    private const val BUDGET_SESSIONS = 2200
+    private const val BUDGET_APPS = 1400
+    private const val BUDGET_ACTIONS = 1200
     private const val APP_CACHE_TTL_MS = 60_000L
+    private const val SESSION_GAP_MS = 10 * 60_000L
 
-    private const val PROMPT_HEADER =
-        "以下是仅保存在本机的用户记忆、已安装APP清单与最近操作轨迹，仅供本次会话背景参考。现在不要操作屏幕，也不要重复念出这些内容；只需简短回复“好的”并等待我的指令。"
-    private const val SECTION_PINNED = "【固定记忆】"
-    private const val SECTION_APPS = "【手机已装APP】"
-    private const val SECTION_ACTIONS = "【最近操作轨迹与APP切换】"
-    private const val SECTION_REPLIES = "【最近AI回复摘要】"
+    private const val HEADER =
+        "以下是仅保存在本机加密库中的用户记忆（含多个历史会话日期、已批准偏好、APP清单与最近操作轨迹），仅供本次会话背景参考。现在不要操作屏幕，也不要逐条复述这些内容；简短回应“好的”并等待我的指令。"
 
-    private val IGNORE_SWITCH_PKGS = setOf(
-        "com.android.systemui",
-        "android",
-    )
-
+    private val IGNORE_SWITCH_PKGS = setOf("com.android.systemui", "android")
     private val TRIVIAL_REPLIES = setOf(
         "好", "好的", "好哒", "收到", "已记住", "记住了", "明白", "明白了",
         "ok", "okay", "got it", "noted", "understood", "done", "sure",
     )
 
+    data class MemoryItem(
+        val id: String,
+        val category: String,
+        val text: String,
+        val ts: Long,
+        val pinned: Boolean,
+    )
+
+    data class PendingItem(
+        val id: String,
+        val category: String,
+        val text: String,
+        val ts: Long,
+        val source: String,
+    )
+
+    data class SessionRecord(
+        val id: String,
+        val startTs: Long,
+        val endTs: Long,
+        val apps: List<String>,
+        val replies: List<String>,
+        val actionCount: Int,
+    )
+
+    data class ActionEntry(
+        val ts: Long,
+        val text: String,
+        val count: Int = 1,
+    )
+
+    data class VaultData(
+        val items: MutableList<MemoryItem> = mutableListOf(),
+        val pending: MutableList<PendingItem> = mutableListOf(),
+        val sessions: MutableList<SessionRecord> = mutableListOf(),
+        val actions: MutableList<ActionEntry> = mutableListOf(),
+        var lastInjectedAtMs: Long = 0L,
+        var lastInjectedChars: Int = 0,
+        var lastInjectedStats: String = "",
+    )
+
+    // In-memory live session tracking
+    @Volatile private var activeSessionStartMs: Long = 0L
+    private val activeSessionApps = LinkedHashSet<String>()
+    private val activeSessionReplies = mutableListOf<String>()
+    private var activeSessionActions = 0
+
     private val labelCache = ConcurrentHashMap<String, String>()
     @Volatile private var cachedApps: List<String> = emptyList()
     @Volatile private var cachedAppsAtMs: Long = 0L
+    @Volatile private var cachedVault: VaultData? = null
 
-    // --- Pure helpers (unit-testable without Android Context) ---
+    fun categoryLabel(cat: String): String = when (cat) {
+        CAT_PREF -> "偏好"
+        CAT_APP -> "常用APP"
+        CAT_WORKFLOW -> "操作习惯"
+        CAT_NOTE -> "任务备忘"
+        CAT_SESSION -> "历次会话"
+        CAT_REPLY -> "AI回复"
+        else -> "其他"
+    }
 
     internal fun normalize(raw: String): String =
         raw.replace(Regex("\\s+"), " ").trim()
+
+    internal fun fmtDateTime(ts: Long): String =
+        SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(ts))
+
+    internal fun fmtShortTime(ts: Long): String =
+        SimpleDateFormat("HH:mm", Locale.US).format(Date(ts))
+
+    internal fun pct(coord: Float, size: Int): Int =
+        (coord * 100f / maxOf(1, size)).toInt().coerceIn(0, 100)
 
     internal fun shouldRecordReply(raw: String, lastEntry: String?): Boolean {
         val text = normalize(raw)
         if (text.isEmpty()) return false
         if (text == SkydiveSession.SAFETY_BANNER) return false
-        if (text.contains(SECTION_PINNED) || text.contains(SECTION_APPS) ||
-            text.contains(SECTION_ACTIONS) || text.contains(SECTION_REPLIES)
+        if (text.contains("【固定偏好") || text.contains("【历次沟通摘要") ||
+            text.contains("【本机已装APP】") || text.contains("【最近操作轨迹")
         ) return false
         val stripped = text.trimEnd('.', '。', '!', '！', '?', '？', ',', '，').lowercase()
         if (stripped in TRIVIAL_REPLIES) return false
@@ -84,158 +145,487 @@ internal object SkydiveMemory {
         return true
     }
 
-    internal fun clip(raw: String, maxChars: Int): String {
-        val text = normalize(raw)
-        return if (text.length <= maxChars) text else text.take(maxChars - 1) + "…"
-    }
-
-    internal fun parseList(rawJson: String?): MutableList<String> {
-        val out = mutableListOf<String>()
-        if (rawJson.isNullOrBlank()) return out
-        val arr = runCatching { JSONArray(rawJson) }.getOrNull() ?: return out
-        for (i in 0 until arr.length()) {
-            val item = arr.opt(i)
-            val text = when (item) {
-                is JSONObject -> item.optString("text")
-                is String -> item
-                else -> ""
-            }
-            val norm = normalize(text)
-            if (norm.isNotEmpty()) out += norm
+    /** Coalesces consecutive identical action strings (e.g. "在[X]滑动 x5") so old sessions stay visible. */
+    internal fun appendCoalescedAction(list: MutableList<ActionEntry>, ts: Long, raw: String) {
+        val clean = normalize(raw).take(120)
+        if (clean.isEmpty()) return
+        val last = list.lastOrNull()
+        if (last != null && last.text == clean && ts - last.ts <= 180_000L) {
+            list[list.lastIndex] = last.copy(ts = ts, count = last.count + 1)
+        } else {
+            list += ActionEntry(ts, clean, 1)
         }
-        return out
+        while (list.size > MAX_ACTION_ITEMS) list.removeAt(0)
     }
 
-    internal fun encodeList(entries: List<String>, nowMs: Long = System.currentTimeMillis()): String {
-        val arr = JSONArray()
-        for (e in entries) arr.put(JSONObject().put("ts", nowMs).put("text", e))
-        return arr.toString()
-    }
-
-    internal fun appendReplyList(existing: List<String>, raw: String): List<String>? {
-        if (!shouldRecordReply(raw, existing.lastOrNull())) return null
-        val next = existing.toMutableList()
-        next += clip(raw, MAX_ENTRY_CHARS)
-        while (next.size > MAX_REPLY_ITEMS) next.removeAt(0)
-        while (next.size > 1 && next.sumOf { it.length + 3 } > MAX_REPLY_CHARS) next.removeAt(0)
-        return next
-    }
-
-    internal fun appendActionList(existing: List<String>, raw: String): List<String>? {
-        val entry = clip(raw, MAX_ACTION_CHARS)
-        if (entry.isEmpty()) return null
-        if (existing.lastOrNull() == entry) return null
-        val next = existing.toMutableList()
-        next += entry
-        while (next.size > MAX_ACTION_ITEMS) next.removeAt(0)
-        while (next.size > 1 && next.sumOf { it.length + 3 } > MAX_ACTION_CHARS_TOTAL) next.removeAt(0)
-        return next
-    }
-
-    internal fun pct(coord: Float, size: Int): Int =
-        (coord * 100f / maxOf(1, size)).toInt().coerceIn(0, 100)
-
-    internal fun formatAppsLine(apps: List<String>, maxChars: Int = MAX_APPS_CHARS): String {
+    internal fun formatAppsLine(apps: List<String>, maxChars: Int): String {
         if (apps.isEmpty()) return ""
         val sb = StringBuilder()
-        var added = 0
-        for (name in apps) {
-            val sep = if (added == 0) "" else "、"
-            if (sb.length + sep.length + name.length > maxChars) break
-            sb.append(sep).append(name)
-            added++
+        var count = 0
+        for (a in apps) {
+            val sep = if (count == 0) "" else "、"
+            if (sb.length + sep.length + a.length > maxChars) break
+            sb.append(sep).append(a)
+            count++
         }
         return sb.toString()
     }
 
-    internal fun buildOpeningPrompt(
-        enabled: Boolean,
-        pinnedRaw: String,
-        includeApps: Boolean,
-        appLabels: List<String>,
-        includeActions: Boolean,
-        actionsRaw: List<String>,
-        autoReplies: Boolean,
-        repliesRaw: List<String>,
-    ): String? {
-        if (!enabled) return null
-        val pinned = pinnedRaw.trim().take(MAX_PINNED_CHARS)
-        val apps = if (includeApps) appLabels.map { normalize(it) }.filter { it.isNotEmpty() }.distinct() else emptyList()
-        val keptActions = if (includeActions) actionsRaw.map { normalize(it) }.filter { it.isNotEmpty() }.toMutableList() else mutableListOf()
-        val keptReplies = if (autoReplies) repliesRaw.map { normalize(it) }.filter { it.isNotEmpty() }.toMutableList() else mutableListOf()
-        var appsLine = formatAppsLine(apps, MAX_APPS_CHARS)
+    // --- Serialization ---
 
-        if (pinned.isEmpty() && appsLine.isEmpty() && keptActions.isEmpty() && keptReplies.isEmpty()) return null
-
-        fun compose(): String = buildString {
-            append(PROMPT_HEADER)
-            if (pinned.isNotEmpty()) {
-                append("\n\n").append(SECTION_PINNED).append("\n").append(pinned)
-            }
-            if (appsLine.isNotEmpty()) {
-                append("\n\n").append(SECTION_APPS).append("\n").append(appsLine)
-            }
-            if (keptActions.isNotEmpty()) {
-                append("\n\n").append(SECTION_ACTIONS)
-                keptActions.forEach { append("\n- ").append(it) }
-            }
-            if (keptReplies.isNotEmpty()) {
-                append("\n\n").append(SECTION_REPLIES)
-                keptReplies.forEach { append("\n- ").append(it) }
-            }
+    private fun toJson(v: VaultData): String {
+        val root = JSONObject()
+        val itemsArr = JSONArray()
+        for (it in v.items) {
+            itemsArr.put(
+                JSONObject()
+                    .put("id", it.id).put("cat", it.category)
+                    .put("text", it.text).put("ts", it.ts).put("pinned", it.pinned),
+            )
         }
-
-        var result = compose()
-        while (result.length > MAX_PROMPT_CHARS && keptActions.isNotEmpty()) {
-            keptActions.removeAt(0)
-            result = compose()
+        val pendArr = JSONArray()
+        for (p in v.pending) {
+            pendArr.put(
+                JSONObject()
+                    .put("id", p.id).put("cat", p.category)
+                    .put("text", p.text).put("ts", p.ts).put("src", p.source),
+            )
         }
-        while (result.length > MAX_PROMPT_CHARS && keptReplies.isNotEmpty()) {
-            keptReplies.removeAt(0)
-            result = compose()
+        val sessArr = JSONArray()
+        for (s in v.sessions) {
+            sessArr.put(
+                JSONObject()
+                    .put("id", s.id).put("start", s.startTs).put("end", s.endTs)
+                    .put("apps", JSONArray(s.apps))
+                    .put("replies", JSONArray(s.replies))
+                    .put("actions", s.actionCount),
+            )
         }
-        var appsCap = MAX_APPS_CHARS
-        while (result.length > MAX_PROMPT_CHARS && appsLine.isNotEmpty() && appsCap > 200) {
-            appsCap -= 200
-            appsLine = formatAppsLine(apps, appsCap)
-            result = compose()
+        val actArr = JSONArray()
+        for (a in v.actions) {
+            actArr.put(JSONObject().put("ts", a.ts).put("text", a.text).put("n", a.count))
         }
-        return result.take(MAX_PROMPT_CHARS)
+        return root
+            .put("v", 1)
+            .put("items", itemsArr)
+            .put("pending", pendArr)
+            .put("sessions", sessArr)
+            .put("actions", actArr)
+            .put("lastInjAt", v.lastInjectedAtMs)
+            .put("lastInjChars", v.lastInjectedChars)
+            .put("lastInjStats", v.lastInjectedStats)
+            .toString()
     }
 
-    // --- Android SharedPreferences & local archive ---
+    private fun fromJson(raw: String): VaultData? = runCatching {
+        val root = JSONObject(raw)
+        val out = VaultData()
+        root.optJSONArray("items")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.items += MemoryItem(
+                    id = o.optString("id", UUID.randomUUID().toString()),
+                    category = o.optString("cat", CAT_NOTE),
+                    text = o.optString("text"),
+                    ts = o.optLong("ts"),
+                    pinned = o.optBoolean("pinned", false),
+                )
+            }
+        }
+        root.optJSONArray("pending")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.pending += PendingItem(
+                    id = o.optString("id", UUID.randomUUID().toString()),
+                    category = o.optString("cat", CAT_REPLY),
+                    text = o.optString("text"),
+                    ts = o.optLong("ts"),
+                    source = o.optString("src", "自动记录"),
+                )
+            }
+        }
+        root.optJSONArray("sessions")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val apps = mutableListOf<String>()
+                o.optJSONArray("apps")?.let { a -> for (j in 0 until a.length()) apps += a.optString(j) }
+                val reps = mutableListOf<String>()
+                o.optJSONArray("replies")?.let { r -> for (j in 0 until r.length()) reps += r.optString(j) }
+                out.sessions += SessionRecord(
+                    id = o.optString("id", UUID.randomUUID().toString()),
+                    startTs = o.optLong("start"),
+                    endTs = o.optLong("end"),
+                    apps = apps,
+                    replies = reps,
+                    actionCount = o.optInt("actions", 0),
+                )
+            }
+        }
+        root.optJSONArray("actions")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.actions += ActionEntry(
+                    ts = o.optLong("ts"),
+                    text = o.optString("text"),
+                    count = o.optInt("n", 1).coerceAtLeast(1),
+                )
+            }
+        }
+        out.lastInjectedAtMs = root.optLong("lastInjAt", 0L)
+        out.lastInjectedChars = root.optInt("lastInjChars", 0)
+        out.lastInjectedStats = root.optString("lastInjStats", "")
+        out
+    }.getOrNull()
+
+    // --- Vault Load & One-Time Plaintext Migration ---
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun isEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_ENABLED, true)
-    fun setEnabled(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_ENABLED, value).apply() }
+    @Synchronized
+    private fun loadLocked(context: Context): VaultData {
+        cachedVault?.let { return it }
+        val raw = SkydiveVault.read(context)
+        val parsed = raw?.let(::fromJson)
+        if (parsed != null) {
+            cachedVault = parsed
+            return parsed
+        }
+        // Migrate legacy v1.0.3 plaintext storage once, grouping historical jsonl into dated sessions!
+        val migrated = migrateLegacyLocked(context)
+        saveLocked(context, migrated)
+        return migrated
+    }
 
-    fun isAutoLogEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_AUTO_LOG, true)
-    fun setAutoLogEnabled(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_AUTO_LOG, value).apply() }
+    private fun saveLocked(context: Context, data: VaultData) {
+        cachedVault = data
+        SkydiveVault.write(context, toJson(data))
+    }
 
-    fun isAppsEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_INCLUDE_APPS, true)
-    fun setAppsEnabled(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_INCLUDE_APPS, value).apply() }
+    private fun migrateLegacyLocked(context: Context): VaultData {
+        val data = VaultData()
+        val p = prefs(context)
+        val now = System.currentTimeMillis()
+        val oldPinned = p.getString(LEGACY_PINNED, "").orEmpty().trim()
+        if (oldPinned.isNotEmpty()) {
+            val safe = MemoryPrivacy.redact(oldPinned)
+            data.items += MemoryItem(UUID.randomUUID().toString(), CAT_PREF, safe, now, pinned = true)
+        }
 
-    fun isActionsEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_INCLUDE_ACTIONS, true)
-    fun setActionsEnabled(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_INCLUDE_ACTIONS, value).apply() }
+        // Parse legacy jsonl into multi-session records split by 10-minute gaps
+        val legacyFile = File(context.applicationContext.filesDir, LEGACY_ARCHIVE)
+        val events = mutableListOf<Triple<Long, String, String>>()
+        if (legacyFile.exists()) {
+            runCatching {
+                legacyFile.forEachLine { line ->
+                    val o = runCatching { JSONObject(line) }.getOrNull() ?: return@forEachLine
+                    val ts = o.optLong("ts", 0L)
+                    val kind = o.optString("kind")
+                    val text = normalize(o.optString("text"))
+                    if (ts > 0 && text.isNotEmpty()) events += Triple(ts, kind, MemoryPrivacy.redact(text))
+                }
+            }
+        }
+        if (events.isNotEmpty()) {
+            events.sortBy { it.first }
+            val appRegex = Regex("""\[([^\]]+)]""")
+            var sStart = events.first().first
+            var sEnd = sStart
+            val sApps = LinkedHashSet<String>()
+            val sReps = mutableListOf<String>()
+            var sActs = 0
+            fun flushSession() {
+                if (sReps.isNotEmpty() || sActs > 0) {
+                    data.sessions += SessionRecord(
+                        id = UUID.randomUUID().toString(),
+                        startTs = sStart,
+                        endTs = sEnd,
+                        apps = sApps.take(8),
+                        replies = sReps.takeLast(4),
+                        actionCount = sActs,
+                    )
+                }
+                sApps.clear(); sReps.clear(); sActs = 0
+            }
+            for ((ts, kind, txt) in events) {
+                if (ts - sEnd > SESSION_GAP_MS) {
+                    flushSession()
+                    sStart = ts
+                }
+                sEnd = ts
+                if (kind == "reply") {
+                    if (shouldRecordReply(txt, sReps.lastOrNull())) sReps += txt.take(140)
+                } else {
+                    sActs++
+                    val stripTime = txt.replace(Regex("""^\d{2}:\d{2}\s*"""), "")
+                    appRegex.findAll(stripTime).forEach { sApps += it.groupValues[1] }
+                    appendCoalescedAction(data.actions, ts, stripTime)
+                }
+            }
+            flushSession()
+            while (data.sessions.size > MAX_SESSION_ITEMS) data.sessions.removeAt(0)
+        }
 
-    fun pinned(context: Context): String = prefs(context).getString(KEY_PINNED, "").orEmpty()
-    fun setPinned(context: Context, value: String) {
-        prefs(context).edit().putString(KEY_PINNED, value.take(MAX_PINNED_CHARS)).apply()
+        // Also rescue any legacy memory_history_json replies not already in sessions
+        val oldRepliesJson = p.getString(LEGACY_REPLIES, null)
+        if (!oldRepliesJson.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(oldRepliesJson)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val ts = o.optLong("ts", now)
+                    val txt = MemoryPrivacy.redact(normalize(o.optString("text")))
+                    if (txt.isEmpty() || !shouldRecordReply(txt, null)) continue
+                    val exists = data.sessions.any { s -> s.replies.any { it.startsWith(txt.take(24)) } } ||
+                        data.items.any { it.text == txt }
+                    if (!exists) {
+                        data.items += MemoryItem(UUID.randomUUID().toString(), CAT_REPLY, txt.take(200), ts, pinned = false)
+                    }
+                }
+            }
+        }
+
+        // Wipe plaintext legacy storage immediately after migration!
+        p.edit().remove(LEGACY_PINNED).remove(LEGACY_REPLIES).remove(LEGACY_ACTIONS).apply()
+        runCatching { if (legacyFile.exists()) legacyFile.delete() }
+        return data
+    }
+
+    // --- Public CRUD / Approval API ---
+
+    @Synchronized
+    fun snapshot(context: Context): VaultData {
+        val d = loadLocked(context)
+        return VaultData(
+            items = d.items.toMutableList(),
+            pending = d.pending.toMutableList(),
+            sessions = d.sessions.toMutableList(),
+            actions = d.actions.toMutableList(),
+            lastInjectedAtMs = d.lastInjectedAtMs,
+            lastInjectedChars = d.lastInjectedChars,
+            lastInjectedStats = d.lastInjectedStats,
+        )
+    }
+
+    /** Returns error message if blocked by sensitive-info filter, else null on success. */
+    @Synchronized
+    fun addItem(context: Context, category: String, rawText: String, pinned: Boolean = false): String? {
+        val text = rawText.trim().take(MAX_ITEM_CHARS)
+        if (text.isEmpty()) return "内容不能为空"
+        if (MemoryPrivacy.isHardBlocked(text)) {
+            val reasons = MemoryPrivacy.detectReasons(text).joinToString("、")
+            return "已拦截敏感信息（$reasons），请勿将密码、密钥、证件号、银行卡或验证码存入记忆。"
+        }
+        val safeText = MemoryPrivacy.redact(text)
+        val data = loadLocked(context)
+        val cat = if (category in CATEGORIES) category else CAT_NOTE
+        data.items += MemoryItem(UUID.randomUUID().toString(), cat, safeText, System.currentTimeMillis(), pinned)
+        saveLocked(context, data)
+        return null
+    }
+
+    /** Returns error message if blocked by sensitive-info filter, else null on success. */
+    @Synchronized
+    fun updateItem(context: Context, id: String, category: String, rawText: String, pinned: Boolean): String? {
+        val text = rawText.trim().take(MAX_ITEM_CHARS)
+        if (text.isEmpty()) return "内容不能为空"
+        if (MemoryPrivacy.isHardBlocked(text)) {
+            val reasons = MemoryPrivacy.detectReasons(text).joinToString("、")
+            return "已拦截敏感信息（$reasons），请移除后再保存。"
+        }
+        val safeText = MemoryPrivacy.redact(text)
+        val data = loadLocked(context)
+        val idx = data.items.indexOfFirst { it.id == id }
+        if (idx < 0) return "未找到该条记忆"
+        val cat = if (category in CATEGORIES) category else data.items[idx].category
+        data.items[idx] = data.items[idx].copy(category = cat, text = safeText, pinned = pinned, ts = System.currentTimeMillis())
+        saveLocked(context, data)
+        return null
     }
 
     @Synchronized
-    fun replyCount(context: Context): Int = parseList(prefs(context).getString(KEY_REPLIES, null)).size
+    fun deleteItem(context: Context, id: String) {
+        val data = loadLocked(context)
+        if (data.items.removeAll { it.id == id }) saveLocked(context, data)
+    }
 
     @Synchronized
-    fun actionCount(context: Context): Int = parseList(prefs(context).getString(KEY_ACTIONS, null)).size
+    fun deleteSession(context: Context, id: String) {
+        val data = loadLocked(context)
+        if (data.sessions.removeAll { it.id == id }) saveLocked(context, data)
+    }
+
+    @Synchronized
+    fun approvePending(context: Context, id: String, editedText: String? = null, category: String? = null): String? {
+        val data = loadLocked(context)
+        val idx = data.pending.indexOfFirst { it.id == id }
+        if (idx < 0) return "记录已处理"
+        val p = data.pending[idx]
+        val finalText = (editedText ?: p.text).trim().take(MAX_ITEM_CHARS)
+        if (finalText.isEmpty()) return "内容不能为空"
+        if (MemoryPrivacy.isHardBlocked(finalText)) {
+            val reasons = MemoryPrivacy.detectReasons(finalText).joinToString("、")
+            return "已拦截敏感信息（$reasons），无法加入正式记忆。"
+        }
+        val safe = MemoryPrivacy.redact(finalText)
+        val finalCat = category?.takeIf { it in CATEGORIES } ?: p.category
+        data.pending.removeAt(idx)
+        data.items += MemoryItem(UUID.randomUUID().toString(), finalCat, safe, System.currentTimeMillis(), pinned = false)
+        saveLocked(context, data)
+        return null
+    }
+
+    @Synchronized
+    fun rejectPending(context: Context, id: String) {
+        val data = loadLocked(context)
+        if (data.pending.removeAll { it.id == id }) saveLocked(context, data)
+    }
+
+    @Synchronized
+    fun approveAllPending(context: Context): Int {
+        val data = loadLocked(context)
+        var added = 0
+        val kept = mutableListOf<PendingItem>()
+        for (p in data.pending) {
+            if (MemoryPrivacy.isHardBlocked(p.text)) {
+                kept += p
+                continue
+            }
+            data.items += MemoryItem(UUID.randomUUID().toString(), p.category, MemoryPrivacy.redact(p.text), p.ts, false)
+            added++
+        }
+        data.pending.clear()
+        data.pending.addAll(kept)
+        saveLocked(context, data)
+        return added
+    }
+
+    @Synchronized
+    fun clearPending(context: Context) {
+        val data = loadLocked(context)
+        data.pending.clear()
+        saveLocked(context, data)
+    }
+
+    @Synchronized
+    fun clearActions(context: Context) {
+        val data = loadLocked(context)
+        data.actions.clear()
+        saveLocked(context, data)
+    }
+
+    @Synchronized
+    fun clearAll(context: Context) {
+        cachedVault = VaultData()
+        SkydiveVault.wipe(context)
+        saveLocked(context, VaultData())
+    }
+
+    // --- Live Session Hooks ---
+
+    @Synchronized
+    fun beginSession() {
+        activeSessionStartMs = System.currentTimeMillis()
+        activeSessionApps.clear()
+        activeSessionReplies.clear()
+        activeSessionActions = 0
+    }
+
+    @Synchronized
+    fun endSession(context: Context) {
+        val start = activeSessionStartMs
+        if (start <= 0L) return
+        activeSessionStartMs = 0L
+        val end = System.currentTimeMillis()
+        if (activeSessionReplies.isEmpty() && activeSessionActions == 0) return
+
+        val data = loadLocked(context)
+        val appsList = activeSessionApps.take(8)
+        val repsList = activeSessionReplies.takeLast(5)
+        if (SkydiveState.memoryRequireApproval(context)) {
+            val summary = buildString {
+                append("${fmtDateTime(start)} 会话（${activeSessionActions}步")
+                if (appsList.isNotEmpty()) append("，涉及：${appsList.joinToString("→")}")
+                append("）")
+                if (repsList.isNotEmpty()) append("：${repsList.joinToString("；")}")
+            }.take(MAX_ITEM_CHARS)
+            data.pending += PendingItem(UUID.randomUUID().toString(), CAT_SESSION, MemoryPrivacy.redact(summary), end, "会话结束自动汇总")
+            while (data.pending.size > MAX_PENDING_ITEMS) data.pending.removeAt(0)
+        } else {
+            data.sessions += SessionRecord(
+                id = UUID.randomUUID().toString(),
+                startTs = start,
+                endTs = end,
+                apps = appsList,
+                replies = repsList,
+                actionCount = activeSessionActions,
+            )
+            while (data.sessions.size > MAX_SESSION_ITEMS) data.sessions.removeAt(0)
+        }
+        saveLocked(context, data)
+        activeSessionApps.clear()
+        activeSessionReplies.clear()
+        activeSessionActions = 0
+    }
+
+    @Synchronized
+    fun recordReply(context: Context, raw: String): Boolean {
+        if (!SkydiveState.memoryEnabled(context) || !SkydiveState.memoryAutoLog(context)) return false
+        val safe = MemoryPrivacy.redact(normalize(raw))
+        if (MemoryPrivacy.isHardBlocked(raw)) return false
+        val data = loadLocked(context)
+        val last = data.pending.lastOrNull()?.text ?: data.items.lastOrNull { it.category == CAT_REPLY }?.text
+        if (!shouldRecordReply(safe, last)) return false
+        val clipped = safe.take(200)
+        if (activeSessionStartMs > 0L) activeSessionReplies += clipped.take(120)
+
+        if (SkydiveState.memoryRequireApproval(context)) {
+            data.pending += PendingItem(UUID.randomUUID().toString(), CAT_REPLY, clipped, System.currentTimeMillis(), "AI 回复待确认")
+            while (data.pending.size > MAX_PENDING_ITEMS) data.pending.removeAt(0)
+        } else {
+            data.items += MemoryItem(UUID.randomUUID().toString(), CAT_REPLY, clipped, System.currentTimeMillis(), pinned = false)
+        }
+        saveLocked(context, data)
+        return true
+    }
+
+    @Synchronized
+    fun recordAction(context: Context, summary: String): Boolean {
+        if (!SkydiveState.memoryEnabled(context) || !SkydiveState.memoryActionsEnabled(context)) return false
+        val safe = MemoryPrivacy.redact(normalize(summary))
+        val data = loadLocked(context)
+        val now = System.currentTimeMillis()
+        appendCoalescedAction(data.actions, now, safe)
+        if (activeSessionStartMs > 0L) activeSessionActions++
+        saveLocked(context, data)
+        return true
+    }
+
+    fun recordAppSwitch(context: Context, fromPkg: String?, toPkg: String?) {
+        if (toPkg.isNullOrBlank() || toPkg == fromPkg) return
+        if (toPkg == context.packageName || toPkg in IGNORE_SWITCH_PKGS) return
+        val fromName = if (fromPkg.isNullOrBlank() || fromPkg == context.packageName) "" else appLabel(context, fromPkg)
+        val toName = appLabel(context, toPkg)
+        if (activeSessionStartMs > 0L) activeSessionApps += toName
+        val summary = if (fromName.isEmpty()) "打开APP[$toName]" else "切换APP:[$fromName]→[$toName]"
+        recordAction(context, summary)
+    }
+
+    @Synchronized
+    fun markInjected(context: Context, chars: Int, stats: String) {
+        val data = loadLocked(context)
+        data.lastInjectedAtMs = System.currentTimeMillis()
+        data.lastInjectedChars = chars
+        data.lastInjectedStats = stats
+        saveLocked(context, data)
+    }
+
+    // --- App Scanning ---
 
     fun appLabel(context: Context, pkg: String?): String {
         if (pkg.isNullOrBlank()) return "未知"
         labelCache[pkg]?.let { return it }
-        val app = context.applicationContext
-        val pm = app.packageManager
+        val pm = context.applicationContext.packageManager
         val label = runCatching {
             val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
@@ -279,77 +669,137 @@ internal object SkydiveMemory {
         return sorted
     }
 
-    private fun timeTag(): String =
-        SimpleDateFormat("HH:mm", Locale.US).format(Date())
+    // --- Prompt Construction (Multi-Session + Categorized + Dated) ---
 
-    private fun appendArchive(context: Context, kind: String, text: String) {
-        runCatching {
-            val file = File(context.applicationContext.filesDir, ARCHIVE_FILE)
-            val line = JSONObject()
-                .put("ts", System.currentTimeMillis())
-                .put("kind", kind)
-                .put("text", text)
-                .toString() + "\n"
-            file.appendText(line)
-            if (file.length() > 200_000L) {
-                val lines = file.readLines()
-                if (lines.size > MAX_ARCHIVE_ITEMS) {
-                    file.writeText(lines.takeLast(MAX_ARCHIVE_ITEMS).joinToString("\n") + "\n")
-                }
+    @Synchronized
+    fun buildOpeningWithStats(context: Context): Pair<String, String>? {
+        if (!SkydiveState.memoryEnabled(context)) return null
+        val data = loadLocked(context)
+        val includeApps = SkydiveState.memoryAppsEnabled(context)
+        val includeActions = SkydiveState.memoryActionsEnabled(context)
+
+        // 1. Approved / pinned items (pinned first, newest first)
+        val approved = data.items
+            .sortedWith(compareByDescending<MemoryItem> { it.pinned }.thenByDescending { it.ts })
+        val approvedLines = mutableListOf<String>()
+        var usedA = 0
+        for (it in approved) {
+            val line = "- [${categoryLabel(it.category)}] ${it.text}"
+            if (usedA + line.length + 1 > BUDGET_APPROVED && approvedLines.isNotEmpty()) break
+            approvedLines += line
+            usedA += line.length + 1
+        }
+
+        // 2. Multi-session summaries WITH DATES (newest 10 sessions, oldest→newest for chronological reading!)
+        val recentSessions = data.sessions.takeLast(10)
+        val sessionLines = mutableListOf<String>()
+        var usedS = 0
+        for (s in recentSessions.asReversed()) {
+            val appsPart = if (s.apps.isNotEmpty()) "APP:${s.apps.joinToString("→")}" else ""
+            val repPart = if (s.replies.isNotEmpty()) "要点:${s.replies.takeLast(3).joinToString("；")}" else ""
+            val line = "- ${fmtDateTime(s.startTs)} (${s.actionCount}步) $appsPart $repPart".trim()
+            if (usedS + line.length + 1 > BUDGET_SESSIONS && sessionLines.isNotEmpty()) break
+            sessionLines.add(0, line)
+            usedS += line.length + 1
+        }
+
+        // 3. Apps
+        val appsList = if (includeApps) launcherApps(context) else emptyList()
+        var appsLine = formatAppsLine(appsList, BUDGET_APPS)
+
+        // 4. Coalesced dated action trace (newest first capped, displayed chronologically)
+        val actionLines = mutableListOf<String>()
+        if (includeActions) {
+            var usedAct = 0
+            for (a in data.actions.asReversed()) {
+                val suffix = if (a.count > 1) " x${a.count}" else ""
+                val line = "- ${fmtDateTime(a.ts)} ${a.text}$suffix"
+                if (usedAct + line.length + 1 > BUDGET_ACTIONS && actionLines.isNotEmpty()) break
+                actionLines.add(0, line)
+                usedAct += line.length + 1
             }
         }
+
+        if (approvedLines.isEmpty() && sessionLines.isEmpty() && appsLine.isEmpty() && actionLines.isEmpty()) {
+            return null
+        }
+
+        fun compose(): String = buildString {
+            append(HEADER)
+            if (approvedLines.isNotEmpty()) {
+                append("\n\n【固定偏好与已批准记忆(${approvedLines.size}条)】\n")
+                append(approvedLines.joinToString("\n"))
+            }
+            if (sessionLines.isNotEmpty()) {
+                append("\n\n【历次沟通摘要(含日期，共${sessionLines.size}场)】\n")
+                append(sessionLines.joinToString("\n"))
+            }
+            if (appsLine.isNotEmpty()) {
+                append("\n\n【本机已装APP(${appsList.size}个)】\n")
+                append(appsLine)
+            }
+            if (actionLines.isNotEmpty()) {
+                append("\n\n【最近操作轨迹(已合并重复)】\n")
+                append(actionLines.joinToString("\n"))
+            }
+        }
+
+        var prompt = compose()
+        while (prompt.length > MAX_PROMPT_CHARS && actionLines.isNotEmpty()) {
+            actionLines.removeAt(0)
+            prompt = compose()
+        }
+        while (prompt.length > MAX_PROMPT_CHARS && sessionLines.isNotEmpty()) {
+            sessionLines.removeAt(0)
+            prompt = compose()
+        }
+        var appsCap = BUDGET_APPS
+        while (prompt.length > MAX_PROMPT_CHARS && appsLine.isNotEmpty() && appsCap > 200) {
+            appsCap -= 200
+            appsLine = formatAppsLine(appsList, appsCap)
+            prompt = compose()
+        }
+        prompt = prompt.take(MAX_PROMPT_CHARS)
+        val stats = "已批准${approvedLines.size}条 · 历史会话${sessionLines.size}场 · 轨迹${actionLines.size}条 · APP${appsList.size}个"
+        return prompt to stats
     }
 
+    /** Export as redacted JSON (safe against accidentally exporting passwords/keys/phones). */
     @Synchronized
-    fun clearHistory(context: Context) {
-        prefs(context).edit().remove(KEY_REPLIES).remove(KEY_ACTIONS).apply()
-        runCatching { File(context.applicationContext.filesDir, ARCHIVE_FILE).delete() }
-    }
-
-    @Synchronized
-    fun recordReply(context: Context, raw: String): Boolean {
-        if (!isEnabled(context) || !isAutoLogEnabled(context)) return false
-        val p = prefs(context)
-        val current = parseList(p.getString(KEY_REPLIES, null))
-        val updated = appendReplyList(current, raw) ?: return false
-        p.edit().putString(KEY_REPLIES, encodeList(updated)).apply()
-        appendArchive(context, "reply", updated.last())
-        return true
-    }
-
-    @Synchronized
-    fun recordAction(context: Context, summary: String): Boolean {
-        if (!isEnabled(context) || !isActionsEnabled(context)) return false
-        val p = prefs(context)
-        val stamped = "${timeTag()} $summary"
-        val current = parseList(p.getString(KEY_ACTIONS, null))
-        val updated = appendActionList(current, stamped) ?: return false
-        p.edit().putString(KEY_ACTIONS, encodeList(updated)).apply()
-        appendArchive(context, "action", updated.last())
-        return true
-    }
-
-    fun recordAppSwitch(context: Context, fromPkg: String?, toPkg: String?) {
-        if (toPkg.isNullOrBlank() || toPkg == fromPkg) return
-        if (toPkg == context.packageName || toPkg in IGNORE_SWITCH_PKGS) return
-        val fromName = if (fromPkg.isNullOrBlank() || fromPkg == context.packageName) "" else appLabel(context, fromPkg)
-        val toName = appLabel(context, toPkg)
-        val summary = if (fromName.isEmpty()) "打开APP[$toName]" else "切换APP: [$fromName]→[$toName]"
-        recordAction(context, summary)
-    }
-
-    @Synchronized
-    fun buildOpening(context: Context): String? {
-        val p = prefs(context)
-        val enabled = p.getBoolean(KEY_ENABLED, true)
-        if (!enabled) return null
-        val pinned = p.getString(KEY_PINNED, "").orEmpty()
-        val includeApps = p.getBoolean(KEY_INCLUDE_APPS, true)
-        val includeActions = p.getBoolean(KEY_INCLUDE_ACTIONS, true)
-        val autoLog = p.getBoolean(KEY_AUTO_LOG, true)
-        val apps = if (includeApps) launcherApps(context) else emptyList()
-        val actions = if (includeActions) parseList(p.getString(KEY_ACTIONS, null)) else emptyList()
-        val replies = if (autoLog) parseList(p.getString(KEY_REPLIES, null)) else emptyList()
-        return buildOpeningPrompt(enabled, pinned, includeApps, apps, includeActions, actions, autoLog, replies)
+    fun exportRedactedJson(context: Context): String {
+        val data = loadLocked(context)
+        val root = JSONObject()
+        root.put("exportedAt", fmtDateTime(System.currentTimeMillis()))
+        root.put("format", "mobilerun-skydive-memory-v1")
+        val itemsArr = JSONArray()
+        for (it in data.items) {
+            itemsArr.put(
+                JSONObject()
+                    .put("category", categoryLabel(it.category))
+                    .put("pinned", it.pinned)
+                    .put("time", fmtDateTime(it.ts))
+                    .put("text", MemoryPrivacy.redact(it.text)),
+            )
+        }
+        val sessArr = JSONArray()
+        for (s in data.sessions) {
+            sessArr.put(
+                JSONObject()
+                    .put("start", fmtDateTime(s.startTs))
+                    .put("end", fmtDateTime(s.endTs))
+                    .put("apps", JSONArray(s.apps))
+                    .put("actionCount", s.actionCount)
+                    .put("replies", JSONArray(s.replies.map(MemoryPrivacy::redact))),
+            )
+        }
+        val actArr = JSONArray()
+        for (a in data.actions) {
+            actArr.put("${fmtDateTime(a.ts)} ${MemoryPrivacy.redact(a.text)}${if (a.count > 1) " x${a.count}" else ""}")
+        }
+        return root
+            .put("approvedItems", itemsArr)
+            .put("sessions", sessArr)
+            .put("recentActions", actArr)
+            .toString(2)
     }
 }

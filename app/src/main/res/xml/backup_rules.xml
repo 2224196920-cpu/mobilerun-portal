@@ -1,15 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-   Backup rules file for API < 31.
-   See https://developer.android.com/guide/topics/data/autobackup
--->
 <full-backup-content>
-    <!-- Exclude device_id from backup to ensure unique IDs per device/emulator -->
     <exclude domain="sharedpref" path="mobilerun_device.xml"/>
     <exclude domain="sharedpref" path="mobilerun_secrets.xml"/>
     <exclude domain="sharedpref" path="mobilerun_sms.xml"/>
     <exclude domain="sharedpref" path="mobilerun_audio.xml"/>
     <exclude domain="sharedpref" path="mobilerun_chatgpt_account.xml"/>
+    <exclude domain="sharedpref" path="mobilerun_skydive.xml"/>
+    <exclude domain="file" path="skydive_memory_log.jsonl"/>
     <exclude domain="database" path="mobilerun_sms.db"/>
     <exclude domain="database" path="mobilerun_sms.db-wal"/>
     <exclude domain="database" path="mobilerun_sms.db-shm"/>

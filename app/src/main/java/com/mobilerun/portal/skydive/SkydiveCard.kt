@@ -3,21 +3,32 @@ package com.mobilerun.portal.skydive
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.view.LayoutInflater
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
-import android.text.Editable
-import android.text.TextWatcher
 import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.widget.SwitchCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.mobilerun.portal.R
-import com.mobilerun.portal.databinding.DialogSkydiveOptionsBinding
 import com.mobilerun.portal.databinding.ViewSkydiveCardBinding
+import kotlin.math.roundToInt
 
-/** The Skydive card on Portal's main screen: sign in, talk, stop, options. */
+/** The Skydive card on Portal's main screen: sign in, talk, stop, Memory Center, full options. */
 class SkydiveCard(private val activity: Activity) {
     private val binding = ViewSkydiveCardBinding.inflate(activity.layoutInflater)
     private val main = Handler(Looper.getMainLooper())
@@ -29,6 +40,9 @@ class SkydiveCard(private val activity: Activity) {
     init {
         binding.skydiveAction.setOnClickListener { act() }
         binding.skydiveOptions.setOnClickListener { options() }
+        binding.skydiveMemoryBtn.setOnClickListener {
+            activity.startActivity(Intent(activity, SkydiveMemoryActivity::class.java))
+        }
         SkydiveState.observe(listener)
     }
 
@@ -50,6 +64,18 @@ class SkydiveCard(private val activity: Activity) {
         val signedIn = ChatGptAccount.signedIn(app)
         val email = if (signedIn) ChatGptAccount.email(app) else null
         binding.skydiveOptions.visibility = if (signedIn && !signingIn) View.VISIBLE else View.GONE
+        binding.skydiveMemoryBtn.visibility = if (supported && !signingIn) View.VISIBLE else View.GONE
+        if (supported && !signingIn) {
+            val snap = runCatching { SkydiveMemory.snapshot(app) }.getOrNull()
+            val pending = snap?.pending?.size ?: 0
+            val items = snap?.items?.size ?: 0
+            val sess = snap?.sessions?.size ?: 0
+            binding.skydiveMemoryBtn.text = if (pending > 0) {
+                "记忆中心（待同意 $pending · 已存 $items · 会话 $sess）"
+            } else {
+                "记忆中心（已存 $items · 会话 $sess）"
+            }
+        }
         binding.skydiveStatus.text = when {
             signingIn -> activity.getString(R.string.skydive_signing_in)
             phase is SkydiveState.Phase.Connecting -> activity.getString(R.string.skydive_connecting)
@@ -100,7 +126,6 @@ class SkydiveCard(private val activity: Activity) {
                 }
             }
             main.post {
-                // Whichever card is showing now re-renders through SkydiveState.
                 SkydiveState.setSigningIn(false)
                 val error = outcome.exceptionOrNull()
                 val text = when {
@@ -113,75 +138,237 @@ class SkydiveCard(private val activity: Activity) {
         }, "ChatGptSignIn").start()
     }
 
+    private fun dp(v: Int) = (v * activity.resources.displayMetrics.density).roundToInt()
+
     private fun options() {
-        val view = DialogSkydiveOptionsBinding.inflate(LayoutInflater.from(activity))
-        val efforts = listOf(view.effortLow, view.effortMedium, view.effortHigh)
-        view.effortGroup.check(efforts[SkydiveState.EFFORTS.indexOf(SkydiveState.effort(app))].id)
-        view.effortGroup.setOnCheckedChangeListener { _, id ->
-            val i = efforts.indexOfFirst { it.id == id }
-            if (i >= 0) SkydiveState.setEffort(app, SkydiveState.EFFORTS[i])
+        val scroll = ScrollView(activity)
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
         }
-        view.speakingGroup.check(if (SkydiveState.keepListening(app)) view.speakingListen.id else view.speakingPause.id)
-        view.speakingGroup.setOnCheckedChangeListener { _, id ->
-            SkydiveState.setKeepListening(app, id == view.speakingListen.id)
+        scroll.addView(root)
+
+        fun section(title: String) {
+            root.addView(TextView(activity).apply {
+                text = title
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(0xFF1F2937.toInt())
+                setPadding(0, dp(14), 0, dp(4))
+            })
         }
-        val refreshMemoryUi = {
-            val enabled = view.memoryEnabledSwitch.isChecked
-            view.memoryAppsSwitch.isEnabled = enabled
-            view.memoryActionsSwitch.isEnabled = enabled
-            view.memoryAutoLogSwitch.isEnabled = enabled
-            view.memoryPinnedInput.isEnabled = enabled
-            view.memoryHistoryStatus.text = activity.getString(
-                R.string.skydive_memory_history_count,
-                SkydiveMemory.replyCount(app),
-                SkydiveMemory.actionCount(app),
-                SkydiveMemory.launcherApps(app).size,
-            )
+
+        fun hint(text: String) {
+            root.addView(TextView(activity).apply {
+                this.text = text
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(0xFF6B7280.toInt())
+                setPadding(0, dp(2), 0, dp(4))
+            })
         }
-        view.memoryEnabledSwitch.isChecked = SkydiveMemory.isEnabled(app)
-        view.memoryAppsSwitch.isChecked = SkydiveMemory.isAppsEnabled(app)
-        view.memoryActionsSwitch.isChecked = SkydiveMemory.isActionsEnabled(app)
-        view.memoryAutoLogSwitch.isChecked = SkydiveMemory.isAutoLogEnabled(app)
-        view.memoryPinnedInput.setText(SkydiveMemory.pinned(app))
-        refreshMemoryUi()
-        view.memoryEnabledSwitch.setOnCheckedChangeListener { _, checked ->
-            SkydiveMemory.setEnabled(app, checked)
-            refreshMemoryUi()
-        }
-        view.memoryAppsSwitch.setOnCheckedChangeListener { _, checked ->
-            SkydiveMemory.setAppsEnabled(app, checked)
-        }
-        view.memoryActionsSwitch.setOnCheckedChangeListener { _, checked ->
-            SkydiveMemory.setActionsEnabled(app, checked)
-        }
-        view.memoryAutoLogSwitch.setOnCheckedChangeListener { _, checked ->
-            SkydiveMemory.setAutoLogEnabled(app, checked)
-        }
-        view.memoryPinnedInput.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                SkydiveMemory.setPinned(app, s?.toString().orEmpty())
+
+        fun toggle(label: String, initial: Boolean, onChange: (Boolean) -> Unit): SwitchCompat =
+            SwitchCompat(activity).apply {
+                text = label
+                isChecked = initial
+                setOnCheckedChangeListener { _, checked -> onChange(checked) }
+                root.addView(this, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             }
-        })
-        view.memoryClearHistory.setOnClickListener {
-            SkydiveMemory.clearHistory(app)
-            refreshMemoryUi()
-            Toast.makeText(app, R.string.skydive_memory_cleared, Toast.LENGTH_SHORT).show()
+
+        fun pickerRow(label: String, currentValue: String, onClick: (TextView) -> Unit) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(0xFFF3F4F6.toInt())
+                }
+            }
+            val valView = TextView(activity).apply {
+                text = currentValue
+                setTextColor(0xFF2E5BFF.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            row.addView(TextView(activity).apply {
+                text = label
+                setTextColor(0xFF111827.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            })
+            row.addView(valView)
+            row.setOnClickListener { onClick(valView) }
+            root.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
         }
+
+        fun <T> showChoice(title: String, items: List<T>, labels: List<String>, current: T, onPick: (T, String) -> Unit) {
+            val idx = items.indexOf(current).coerceAtLeast(0)
+            MaterialAlertDialogBuilder(activity)
+                .setTitle(title)
+                .setSingleChoiceItems(labels.toTypedArray(), idx) { dlg, which ->
+                    onPick(items[which], labels[which])
+                    dlg.dismiss()
+                }
+                .setNegativeButton(R.string.skydive_close, null)
+                .show()
+        }
+
+        // 1. Thinking & Mic
+        section("思考与通话")
+        val efforts = SkydiveState.EFFORTS
+        val effortLabels = listOf("快速（最省延迟）", "均衡", "深度")
+        pickerRow("思考深度", effortLabels.getOrElse(efforts.indexOf(SkydiveState.effort(app))) { "快速" }) { tv ->
+            showChoice("思考深度", efforts, effortLabels, SkydiveState.effort(app)) { v, l ->
+                SkydiveState.setEffort(app, v); tv.text = l
+            }
+        }
+        toggle("ChatGPT 说话时持续聆听（可随时打断）", SkydiveState.keepListening(app)) {
+            SkydiveState.setKeepListening(app, it)
+        }
+
+        // 2. Voice & Local TTS (#1 & #10)
+        section("声音与朗读")
+        toggle("朗读屏幕文字回复（本地 TTS）", SkydiveState.ttsEnabled(app)) {
+            SkydiveState.setTtsEnabled(app, it)
+        }
+        val curVoiceLabel = SkydiveState.ttsVoiceName(app).ifEmpty { "自动（跟随语言）" }
+        pickerRow("本地朗读音色", curVoiceLabel.substringAfterLast('-').take(20)) { tv ->
+            Toast.makeText(app, "正在读取手机已装音色…", Toast.LENGTH_SHORT).show()
+            SkydiveVoice.listSystemVoicesAsync(app) { voices ->
+                main.post {
+                    val ids = voices.map { it.id }
+                    val labels = voices.map { it.label }
+                    showChoice("选择本地朗读音色", ids, labels, SkydiveState.ttsVoiceName(app)) { v, l ->
+                        SkydiveState.setTtsVoiceName(app, v)
+                        tv.text = l.take(20)
+                    }
+                }
+            }
+        }
+        val rates = SkydiveState.TTS_RATES
+        val rateLabels = rates.map { "${it}x" }
+        pickerRow("朗读语速", "${SkydiveState.ttsRate(app)}x") { tv ->
+            showChoice("朗读语速", rates, rateLabels, SkydiveState.ttsRate(app)) { v, l ->
+                SkydiveState.setTtsRate(app, v); tv.text = l
+            }
+        }
+        val pitches = SkydiveState.TTS_PITCHES
+        val pitchLabels = pitches.map { "${it}x" }
+        pickerRow("朗读音调", "${SkydiveState.ttsPitch(app)}x") { tv ->
+            showChoice("朗读音调", pitches, pitchLabels, SkydiveState.ttsPitch(app)) { v, l ->
+                SkydiveState.setTtsPitch(app, v); tv.text = l
+            }
+        }
+        root.addView(Button(activity).apply {
+            text = "试听当前本地音色"
+            isAllCaps = false
+            setOnClickListener {
+                SkydiveVoice.previewVoiceAsync(app, "你好，我是当前选择的本地朗读声音。")
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+        hint("说明：ChatGPT 实时云端通话音色由 OpenAI 账号决定（官方无 Avani 音色，如需切换请去 ChatGPT 官方 App 语音设置）；上面控制的是本机朗读屏幕文字的声音，如觉重复可直接关掉上面开关。")
+
+        // 3. Screen text & anti-clutter (#2 & #8)
+        section("屏幕文字与防遮挡")
+        toggle("显示常驻“正在聆听”状态条", SkydiveState.showStandingStatus(app)) {
+            SkydiveState.setShowStandingStatus(app, it)
+        }
+        val bDurs = SkydiveState.BANNER_DURATIONS_MS
+        val bDurLabels = listOf("隐藏", "1.5 秒", "2.5 秒（推荐）", "4 秒", "6 秒", "10 秒")
+        fun durLabel(ms: Long) = if (ms <= 0L) "隐藏" else "${ms / 1000.0} 秒"
+        pickerRow("底部提示停留时间", durLabel(SkydiveState.bannerDurationMs(app))) { tv ->
+            showChoice("底部提示停留时间", bDurs, bDurLabels, SkydiveState.bannerDurationMs(app)) { v, l ->
+                SkydiveState.setBannerDurationMs(app, v); tv.text = l
+            }
+        }
+        val bLines = SkydiveState.BANNER_MAX_LINES
+        val bLineLabels = bLines.map { "$it 行" }
+        pickerRow("底部提示最大行数", "${SkydiveState.bannerMaxLines(app)} 行") { tv ->
+            showChoice("底部提示最大行数", bLines, bLineLabels, SkydiveState.bannerMaxLines(app)) { v, l ->
+                SkydiveState.setBannerMaxLines(app, v); tv.text = l
+            }
+        }
+        val nModes = SkydiveState.NOTE_MODES
+        val nModeLabels = listOf("关闭文字标注", "仅保留1条自动消失（推荐）", "保留（最多3条）")
+        pickerRow("屏幕气泡标注模式", nModeLabels.getOrElse(nModes.indexOf(SkydiveState.noteMode(app))) { "自动" }) { tv ->
+            showChoice("屏幕气泡标注模式", nModes, nModeLabels, SkydiveState.noteMode(app)) { v, l ->
+                SkydiveState.setNoteMode(app, v); tv.text = l
+            }
+        }
+        val nDurs = SkydiveState.NOTE_DURATIONS_MS
+        val nDurLabels = nDurs.map { "${it / 1000.0} 秒" }
+        pickerRow("气泡标注消失时间", "${SkydiveState.noteDurationMs(app) / 1000.0} 秒") { tv ->
+            showChoice("气泡标注消失时间", nDurs, nDurLabels, SkydiveState.noteDurationMs(app)) { v, l ->
+                SkydiveState.setNoteDurationMs(app, v); tv.text = l
+            }
+        }
+        toggle("显示画线/圈选标注", SkydiveState.showStrokes(app)) {
+            SkydiveState.setShowStrokes(app, it)
+        }
+
+        // 4. Pointer customization
+        section("鼠标指针")
+        val pScales = SkydiveState.POINTER_SCALES
+        val pScaleLabels = listOf("完全隐藏", "极小（35%）", "小（52%，推荐）", "标准（100%）")
+        pickerRow("指针大小", pScaleLabels.getOrElse(pScales.indexOf(SkydiveState.pointerScale(app))) { "小" }) { tv ->
+            showChoice("指针大小", pScales, pScaleLabels, SkydiveState.pointerScale(app)) { v, l ->
+                SkydiveState.setPointerScale(app, v); tv.text = l
+            }
+        }
+        val pAlphas = SkydiveState.POINTER_ALPHAS
+        val pAlphaLabels = listOf("20%", "35%（推荐）", "60%", "100%")
+        pickerRow("指针透明度", pAlphaLabels.getOrElse(pAlphas.indexOf(SkydiveState.pointerAlpha(app))) { "35%" }) { tv ->
+            showChoice("指针透明度", pAlphas, pAlphaLabels, SkydiveState.pointerAlpha(app)) { v, l ->
+                SkydiveState.setPointerAlpha(app, v); tv.text = l
+            }
+        }
+        toggle("点击时显示蓝圈波纹", SkydiveState.pointerRipple(app)) {
+            SkydiveState.setPointerRipple(app, it)
+        }
+
+        // 5. Memory & Security (#3, #5, #6, #9)
+        section("本地加密记忆与安全")
+        root.addView(Button(activity).apply {
+            text = "打开记忆中心（查看 / 审批 / 编辑 / 导出）"
+            isAllCaps = false
+            setOnClickListener {
+                activity.startActivity(Intent(activity, SkydiveMemoryActivity::class.java))
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        toggle("启动通话时注入本地记忆", SkydiveState.memoryEnabled(app)) {
+            SkydiveState.setMemoryEnabled(app, it)
+        }
+        toggle("新增自动记忆前先征求我的同意", SkydiveState.memoryRequireApproval(app)) {
+            SkydiveState.setMemoryRequireApproval(app, it)
+        }
+        toggle("自动记录 AI 回复与会话摘要", SkydiveState.memoryAutoLog(app)) {
+            SkydiveState.setMemoryAutoLog(app, it)
+        }
+        toggle("自动附带手机已装 APP 清单", SkydiveState.memoryAppsEnabled(app)) {
+            SkydiveState.setMemoryAppsEnabled(app, it)
+        }
+        toggle("自动记录操作轨迹与 APP 切换（不含明文）", SkydiveState.memoryActionsEnabled(app)) {
+            SkydiveState.setMemoryActionsEnabled(app, it)
+        }
+        toggle("查看记忆需系统锁屏验证", SkydiveState.memoryLockView(app)) {
+            SkydiveState.setMemoryLockView(app, it)
+        }
+        toggle("导出记忆需系统锁屏验证", SkydiveState.memoryLockExport(app)) {
+            SkydiveState.setMemoryLockExport(app, it)
+        }
+        hint("全部记忆使用 Android Keystore AES-256-GCM 硬件加密存储，已排除云备份与手机搬家，且强制拦截密码/密钥/银行卡/证件号/验证码。本地 HTTP/WS 服务已锁死 127.0.0.1。")
+
         MaterialAlertDialogBuilder(activity)
             .setTitle(R.string.skydive_options)
-            .setView(view.root)
-            .setOnDismissListener {
-                SkydiveMemory.setPinned(app, view.memoryPinnedInput.text?.toString().orEmpty())
-            }
+            .setView(scroll)
             .setNeutralButton(R.string.skydive_sign_out) { _, _ ->
                 if (SkydiveState.running && supported) SkydiveService.stop(activity)
                 ChatGptAccount.signOut(app)
                 SkydiveState.set(SkydiveState.Phase.Idle)
                 render()
             }
-            .setNegativeButton(R.string.skydive_close, null)
+            .setNegativeButton(R.string.skydive_close) { _, _ -> render() }
             .show()
     }
 }
