@@ -54,7 +54,7 @@ internal class SkydiveOverlay(
 
     private fun dp(v: Int) = (v * density).roundToInt()
 
-    private val pillHeightPx = dp(27)
+    private val pillHeightPx = dp(28)
 
     private val dotBg = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
@@ -117,8 +117,8 @@ internal class SkydiveOverlay(
         gravity = Gravity.CENTER_VERTICAL
         background = GradientDrawable().apply {
             cornerRadius = (pillHeightPx / 2f)
-            setColor(0xF508080A.toInt())
-            setStroke((0.8f * density).roundToInt().coerceAtLeast(1), 0x33FFFFFF)
+            setColor(0xFF000000.toInt())
+            setStroke((0.8f * density).roundToInt().coerceAtLeast(1), 0x38FFFFFF)
         }
         elevation = dp(6).toFloat()
         addView(leftFrame, LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT))
@@ -155,6 +155,7 @@ internal class SkydiveOverlay(
     private var scrollRightMax = 0
     private var scrollCutout: Rect? = null
     private var scrollSpacerPx = 0
+    private var lockPillWidth = false
 
     private val bannerDone = Runnable {
         showIsland(if (SkydiveState.showStandingStatus(service)) persistent else null, isLiveDot = true)
@@ -164,7 +165,7 @@ internal class SkydiveOverlay(
         override fun run() {
             if (closed || currentPages.size <= 1) return
             pageIdx = (pageIdx + 1) % currentPages.size
-            renderIslandSlice(currentPages[pageIdx], scrollCutout, scrollSpacerPx)
+            renderIslandSlice(currentPages[pageIdx], scrollCutout, scrollSpacerPx, lockPillWidth)
             val delay = if (pageIdx == currentPages.lastIndex) PAGE_LAST_MS else PAGE_STEP_MS
             main.postDelayed(this, delay)
         }
@@ -173,11 +174,11 @@ internal class SkydiveOverlay(
     private val scrollTick = object : Runnable {
         override fun run() {
             if (closed || scrollLoopText.isEmpty()) return
-            scrollOffset = (scrollOffset + 1) % scrollLoopText.length
+            scrollOffset = nextCpEnd(scrollLoopText, scrollOffset) % scrollLoopText.length
             val rotated = scrollLoopText.substring(scrollOffset) + scrollLoopText.substring(0, scrollOffset)
             val left = if (scrollLeftMax > 0) takePrefixByWidth(rotated, 0, scrollLeftMax) else ""
             val right = takePrefixByWidth(rotated, left.length, scrollRightMax)
-            renderIslandSlice(Page(left, right, ""), scrollCutout, scrollSpacerPx)
+            renderIslandSlice(Page(left, right, ""), scrollCutout, scrollSpacerPx, lockPillWidth)
             main.postDelayed(this, if (scrollOffset == 0) SCROLL_START_MS else SCROLL_STEP_MS)
         }
     }
@@ -287,6 +288,9 @@ internal class SkydiveOverlay(
         }
     }
 
+    private fun nextCpEnd(s: String, idx: Int): Int =
+        if (idx < s.length) idx + Character.charCount(s.codePointAt(idx)) else idx
+
     private fun measureTextPx(s: String): Float = if (s.isEmpty()) 0f else leftText.paint.measureText(s)
 
     private fun takePrefixByWidth(text: String, start: Int, maxPx: Int): String {
@@ -294,7 +298,7 @@ internal class SkydiveOverlay(
         val paint = leftText.paint
         var end = start
         while (end < text.length) {
-            val next = end + 1
+            val next = nextCpEnd(text, end)
             if (paint.measureText(text, start, next) > maxPx && end > start) break
             end = next
         }
@@ -307,14 +311,15 @@ internal class SkydiveOverlay(
             return if (total <= rightMaxPx) "" to text else null
         }
         // Short idle labels sit cleanly on the right of the camera next to a compact left dot.
-        if (text.length <= 4 && total <= rightMaxPx) return "" to text
+        if (text.codePointCount(0, text.length) <= 4 && total <= rightMaxPx) return "" to text
         if (total > leftMaxPx + rightMaxPx) return null
 
         val mid = text.length / 2
-        // Search around midpoint for a balanced split where both sides fit strictly.
+        // Search code-point boundaries around midpoint for a balanced split (never splits emoji surrogates).
         var best: Pair<String, String>? = null
         var bestDiff = Float.MAX_VALUE
-        for (idx in 1 until text.length) {
+        var idx = nextCpEnd(text, 0)
+        while (idx < text.length) {
             val l = text.substring(0, idx)
             val r = text.substring(idx)
             val lw = measureTextPx(l)
@@ -326,6 +331,7 @@ internal class SkydiveOverlay(
                     best = l to r
                 }
             }
+            idx = nextCpEnd(text, idx)
         }
         if (best != null) return best
         val l = takePrefixByWidth(text, 0, leftMaxPx)
@@ -337,11 +343,17 @@ internal class SkydiveOverlay(
         splitBalancedOnePage(text, leftMaxPx, rightMaxPx)?.let { (l, r) ->
             return listOf(Page(l, r, ""))
         }
-        val badgeReserve = ceil(pageBadge.paint.measureText(" 99/99")).toInt() + dp(6)
+        val estPages = measureTextPx(text) / maxOf(1f, (leftMaxPx + rightMaxPx) * 0.72f)
+        val badgeSample = when {
+            estPages >= 99f -> " 999/999"
+            estPages >= 9f -> " 99/99"
+            else -> " 9/9"
+        }
+        val badgeReserve = ceil(pageBadge.paint.measureText(badgeSample)).toInt() + dp(6)
         val rightPageMax = (rightMaxPx - badgeReserve).coerceAtLeast(dp(24))
         val rawSlices = mutableListOf<Pair<String, String>>()
         var idx = 0
-        while (idx < text.length && rawSlices.size < 40) {
+        while (idx < text.length && rawSlices.size < 120) {
             val l = if (leftMaxPx > 0) takePrefixByWidth(text, idx, leftMaxPx) else ""
             idx += l.length
             val r = takePrefixByWidth(text, idx, rightPageMax)
@@ -378,8 +390,8 @@ internal class SkydiveOverlay(
             spacerPx = cutout.width() + dp(8)
             val camLeft = cutout.centerX() - spacerPx / 2
             val camRight = cutout.centerX() + spacerPx / 2
-            val minLeftEdge = (screenW * 0.14f).roundToInt() // clear of clock
-            val maxRightEdge = (screenW * 0.79f).roundToInt() // clear of speed/VPN/battery
+            val minLeftEdge = (screenW * 0.132f).roundToInt() // clear of clock, hides first notif icon cleanly
+            val maxRightEdge = (screenW * 0.795f).roundToInt() // clear of speed/VPN/battery
             leftMaxTextPx = (camLeft - minLeftEdge - dp(25)).coerceAtLeast(dp(24))
             rightMaxTextPx = (maxRightEdge - camRight - dp(14)).coerceAtLeast(dp(24))
         } else {
@@ -394,6 +406,7 @@ internal class SkydiveOverlay(
         scrollRightMax = rightMaxTextPx
 
         if (longMode == "clip") {
+            lockPillWidth = false
             leftText.ellipsize = TextUtils.TruncateAt.END
             rightText.ellipsize = TextUtils.TruncateAt.END
             val single = splitBalancedOnePage(text, leftMaxTextPx, rightMaxTextPx)
@@ -404,7 +417,7 @@ internal class SkydiveOverlay(
                 val r = text.substring(l.length)
                 Page(l, r, "")
             }
-            renderIslandSlice(page, cutout, spacerPx)
+            renderIslandSlice(page, cutout, spacerPx, lockWidth = false)
             return
         }
 
@@ -412,32 +425,35 @@ internal class SkydiveOverlay(
         rightText.ellipsize = null
         val onePage = splitBalancedOnePage(text, leftMaxTextPx, rightMaxTextPx)
         if (onePage != null) {
-            renderIslandSlice(Page(onePage.first, onePage.second, ""), cutout, spacerPx)
+            lockPillWidth = false
+            renderIslandSlice(Page(onePage.first, onePage.second, ""), cutout, spacerPx, lockWidth = false)
             return
         }
 
         if (longMode == "scroll") {
+            lockPillWidth = true
             scrollLoopText = "$text    "
             scrollOffset = 0
             val l = if (leftMaxTextPx > 0) takePrefixByWidth(scrollLoopText, 0, leftMaxTextPx) else ""
             val r = takePrefixByWidth(scrollLoopText, l.length, rightMaxTextPx)
-            renderIslandSlice(Page(l, r, ""), cutout, spacerPx)
+            renderIslandSlice(Page(l, r, ""), cutout, spacerPx, lockWidth = true)
             main.postDelayed(scrollTick, SCROLL_START_MS)
             return
         }
 
-        // Default "page": crisp auto-paging through the complete message so trailing text is always readable.
+        // Default "page": crisp auto-paging through the complete message with locked pill width (zero edge jitter).
         currentPages = buildPages(text, leftMaxTextPx, rightMaxTextPx)
+        lockPillWidth = currentPages.size > 1
         pageIdx = 0
-        renderIslandSlice(currentPages[0], cutout, spacerPx)
+        renderIslandSlice(currentPages[0], cutout, spacerPx, lockPillWidth)
         if (currentPages.size > 1) {
             main.postDelayed(pageTick, PAGE_STEP_MS)
         }
     }
 
-    private fun renderIslandSlice(page: Page, cutout: Rect?, spacerPx: Int) {
+    private fun renderIslandSlice(page: Page, cutout: Rect?, spacerPx: Int, lockWidth: Boolean) {
         val showLeft = page.left.isNotEmpty()
-        leftText.visibility = if (showLeft) View.VISIBLE else View.GONE
+        leftText.visibility = if (showLeft || (lockWidth && cutout != null)) View.VISIBLE else View.GONE
         leftText.text = page.left
 
         rightText.text = page.right
@@ -447,25 +463,34 @@ internal class SkydiveOverlay(
         pageBadge.text = page.badge
 
         val safety = dp(2)
-        val leftTextW = if (showLeft) (ceil(measureTextPx(page.left)).toInt() + safety).coerceAtMost(scrollLeftMax) else 0
-        val rightTextW = (ceil(measureTextPx(page.right)).toInt() + safety).coerceAtMost(scrollRightMax)
+        val measuredLeftW = if (showLeft) (ceil(measureTextPx(page.left)).toInt() + safety).coerceAtMost(scrollLeftMax) else 0
+        val measuredRightW = (ceil(measureTextPx(page.right)).toInt() + safety).coerceAtMost(scrollRightMax)
         val badgeW = if (showBadge) ceil(pageBadge.paint.measureText(page.badge)).toInt() + dp(4) else 0
 
+        val leftTextW = if (lockWidth && cutout != null) scrollLeftMax else measuredLeftW
         val leftFrameW = if (cutout != null) {
-            dp(10) + dp(6) + (if (showLeft) dp(5) + leftTextW else 0) + dp(3)
+            dp(10) + dp(6) + (if (showLeft || lockWidth) dp(5) + leftTextW else 0) + dp(3)
         } else {
             dp(11) + dp(6) + dp(4)
         }
+        val rightInnerW = if (lockWidth) scrollRightMax else (measuredRightW + badgeW).coerceAtMost(scrollRightMax)
         val rightFrameW = if (cutout != null) {
-            dp(3) + rightTextW + badgeW + dp(10)
+            dp(3) + rightInnerW + dp(10)
         } else {
-            dp(3) + (rightTextW + badgeW).coerceAtMost(scrollRightMax) + dp(11)
+            dp(3) + rightInnerW + dp(11)
         }
         val totalW = leftFrameW + spacerPx + rightFrameW
 
-        (leftText.layoutParams as LinearLayout.LayoutParams).width = if (showLeft) leftTextW else 0
-        val maxRightInner = if (cutout != null) (scrollRightMax - badgeW).coerceAtLeast(0) else (scrollRightMax - badgeW).coerceAtLeast(0)
-        (rightText.layoutParams as LinearLayout.LayoutParams).width = rightTextW.coerceAtMost(maxRightInner)
+        (leftText.layoutParams as LinearLayout.LayoutParams).width = if (showLeft || (lockWidth && cutout != null)) leftTextW else 0
+        val rtLp = rightText.layoutParams as LinearLayout.LayoutParams
+        if (lockWidth) {
+            rtLp.width = 0
+            rtLp.weight = 1f
+        } else {
+            val maxRightInner = (scrollRightMax - badgeW).coerceAtLeast(0)
+            rtLp.width = measuredRightW.coerceAtMost(maxRightInner)
+            rtLp.weight = 0f
+        }
         (leftFrame.layoutParams as LinearLayout.LayoutParams).width = leftFrameW
         (camSpacer.layoutParams as LinearLayout.LayoutParams).width = spacerPx
         (rightFrame.layoutParams as LinearLayout.LayoutParams).width = rightFrameW
@@ -481,7 +506,7 @@ internal class SkydiveOverlay(
             (screenW - totalW) / 2
         }
         val targetY = if (cutout != null) {
-            ((cutout.bottom - pillHeightPx) / 2).coerceAtLeast(dp(2))
+            ((cutout.bottom - pillHeightPx) / 2 + dp(1)).coerceAtLeast(dp(2))
         } else {
             statusInset + dp(SkydiveState.islandOffsetDp(service))
         }

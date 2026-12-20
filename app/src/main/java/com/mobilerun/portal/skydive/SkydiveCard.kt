@@ -232,9 +232,10 @@ class SkydiveCard(private val activity: Activity) {
         toggle("朗读屏幕文字回复（本地 TTS）", SkydiveState.ttsEnabled(app)) {
             SkydiveState.setTtsEnabled(app, it)
         }
-        // Auto-clear any stale non-Chinese saved voice so replies never speak Korean/foreign language by mistake.
+        // Auto-clear known foreign BCP-47 saved voices without touching valid Chinese names (zh/cmn/zho/custom).
         val savedVoice = SkydiveState.ttsVoiceName(app)
-        if (savedVoice.isNotEmpty() && !savedVoice.startsWith("zh", ignoreCase = true) && !savedVoice.startsWith("cmn", ignoreCase = true)) {
+        val foreignVoiceRe = Regex("^(ko|ja|en|de|fr|es|ar|fil|ru|vi|th|id|pt|it|hi|tr|pl|nl|sv|uk|cs|hu|ro|he|fa)-", RegexOption.IGNORE_CASE)
+        if (savedVoice.isNotEmpty() && foreignVoiceRe.containsMatchIn(savedVoice)) {
             SkydiveState.setTtsVoiceName(app, "")
         }
         val curVoiceLabel = SkydiveState.ttsVoiceName(app).ifEmpty { "自动（推荐中文）" }
