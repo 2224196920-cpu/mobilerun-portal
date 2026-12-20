@@ -1,6 +1,7 @@
 package com.mobilerun.portal.skydive
 
 import android.accessibilityservice.AccessibilityService
+import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -24,9 +25,9 @@ import android.widget.TextView
 import kotlin.math.roundToInt
 
 /**
- * Everything Skydive draws on screen: configurable compact pointer, auto-expiring annotations,
- * and a non-touchable, minimal status banner. Bottom control bar (mic/keyboard/stop) is removed.
- * Main thread only.
+ * Skydive overlay (v1.0.5): Apple Dynamic Island capsule centered right below the front camera cutout.
+ * Single line, stays visible until replaced (configurable), permanently non-touchable so touches pass through.
+ * Bottom control bar (mic/keyboard/stop) remains removed. Main thread only.
  */
 @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.R)
 internal class SkydiveOverlay(
@@ -39,24 +40,53 @@ internal class SkydiveOverlay(
     private val density = service.resources.displayMetrics.density
     private val main = Handler(Looper.getMainLooper())
     private val insets = wm.maximumWindowMetrics.windowInsets
-    private val statusInset = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()).top
-    private val navInset = insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
+    private val statusInset = insets.getInsetsIgnoringVisibility(
+        WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
+    ).top
 
-    val annotations = Annotations(service).apply { reservedTop = statusInset.toFloat() }
-    private val pointer = Pointer(service)
+    private fun dp(v: Int) = (v * density).roundToInt()
+
+    private val dotBg = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(0xFF34C759.toInt())
+    }
+    private val dot = View(service).apply {
+        background = dotBg
+    }
+    private var dotPulse: ObjectAnimator? = null
+
     private val status = TextView(service).apply {
         setTextColor(Color.WHITE)
         textSize = 12f
         maxLines = SkydiveState.bannerMaxLines(service)
         ellipsize = android.text.TextUtils.TruncateAt.END
-        maxWidth = (wm.maximumWindowMetrics.bounds.width() * 0.78f).roundToInt()
-        setPadding(dp(10), dp(4), dp(10), dp(4))
+        maxWidth = (wm.maximumWindowMetrics.bounds.width() * 0.72f).roundToInt()
+        includeFontPadding = false
+    }
+
+    // Apple-style Dynamic Island pill right underneath the front camera hole.
+    private val island = LinearLayout(service).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumWidth = dp(86)
+        setPadding(dp(11), dp(5), dp(12), dp(5))
         background = GradientDrawable().apply {
-            cornerRadius = dp(12).toFloat()
-            setColor(0xCC121216.toInt())
+            cornerRadius = dp(20).toFloat()
+            setColor(0xF208080A.toInt())
+            setStroke((0.8f * density).roundToInt().coerceAtLeast(1), 0x33FFFFFF)
         }
+        elevation = dp(6).toFloat()
+        addView(dot, LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginEnd = dp(7) })
+        addView(status, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         visibility = View.GONE
     }
+
+    val annotations = Annotations(service).apply {
+        reservedTop = (statusInset + dp(38)).toFloat()
+        onIslandNote = { text -> main.post { if (!closed) banner(text) } }
+    }
+    private val pointer = Pointer(service)
+
     // Flipping one nearly transparent pixel makes the system compose a new frame on a still screen.
     private val pixel = View(service).apply { setBackgroundColor(0x01000000) }
     private var pixelOdd = false
@@ -66,24 +96,18 @@ internal class SkydiveOverlay(
         addView(pointer, MATCH_PARENT, MATCH_PARENT)
         addView(pixel, FrameLayout.LayoutParams(1, 1))
     }
+
     private var persistent: String? = null
+    private var islandParams: WindowManager.LayoutParams? = null
     private val bannerDone = Runnable {
-        showStatus(if (SkydiveState.showStandingStatus(service)) persistent else null)
+        showIsland(if (SkydiveState.showStandingStatus(service)) persistent else null, isLiveDot = true)
     }
-    private val dock = LinearLayout(service).apply {
-        orientation = LinearLayout.VERTICAL
-        gravity = Gravity.CENTER_HORIZONTAL
-        addView(status, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-    }
-    private var dockParams: WindowManager.LayoutParams? = null
 
     fun nudge() {
         if (layer.parent == null) return
         pixelOdd = !pixelOdd
         pixel.setBackgroundColor(if (pixelOdd) 0x02000000 else 0x01000000)
     }
-
-    private fun dp(v: Int) = (v * density).roundToInt()
 
     private fun params(w: Int, h: Int, extra: Int) = WindowManager.LayoutParams(
         w, h, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -100,12 +124,23 @@ internal class SkydiveOverlay(
         wm.addView(layer, params(MATCH_PARENT, MATCH_PARENT,
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON))
         val p = params(WRAP_CONTENT, WRAP_CONTENT, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = navInset + dp(10)
-            title = "Skydive"
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = statusInset + dp(SkydiveState.islandOffsetDp(service))
+            title = "SkydiveIsland"
         }
-        wm.addView(dock, p)
-        dockParams = p
+        wm.addView(island, p)
+        islandParams = p
+        startDotPulse()
+    }
+
+    private fun startDotPulse() {
+        dotPulse?.cancel()
+        dotPulse = ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0.35f).apply {
+            duration = 950L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            start()
+        }
     }
 
     var closed = false
@@ -114,38 +149,52 @@ internal class SkydiveOverlay(
     fun close() {
         closed = true
         main.removeCallbacks(bannerDone)
+        dotPulse?.cancel()
+        dotPulse = null
         annotations.clear()
         pointer.stop()
         if (layer.parent != null) wm.removeViewImmediate(layer)
-        if (dock.parent != null) wm.removeViewImmediate(dock)
-        dockParams = null
+        if (island.parent != null) wm.removeViewImmediate(island)
+        islandParams = null
     }
 
-    /** Standing status line (hidden by default so "正在聆听" never covers WeChat's input box!). */
     fun setStatus(text: String?) {
         persistent = text
         if (!main.hasCallbacks(bannerDone)) {
-            showStatus(if (SkydiveState.showStandingStatus(service)) text else null)
+            showIsland(if (SkydiveState.showStandingStatus(service)) text else null, isLiveDot = true)
         }
     }
 
-    /** Short auto-fading banner respecting user's bannerDurationMs and bannerMaxLines settings. */
+    /** Shows one crisp line in the Dynamic Island; -1L stays visible until the next message replaces it! */
     fun banner(text: String) {
         main.removeCallbacks(bannerDone)
         val ms = SkydiveState.bannerDurationMs(service)
-        if (ms <= 0L) {
-            showStatus(if (SkydiveState.showStandingStatus(service)) persistent else null)
+        if (ms == 0L) {
+            showIsland(if (SkydiveState.showStandingStatus(service)) persistent else null, isLiveDot = true)
             return
         }
-        status.maxLines = SkydiveState.bannerMaxLines(service)
-        showStatus(text)
-        main.postDelayed(bannerDone, ms)
+        val clean = text.replace(Regex("\s+"), " ").trim()
+        showIsland(clean, isLiveDot = false)
+        if (ms > 0L) main.postDelayed(bannerDone, ms)
     }
 
-    private fun showStatus(text: String?) {
+    private fun showIsland(text: String?, isLiveDot: Boolean) {
+        // Keep island position synced if user tweaked offset in settings
+        islandParams?.let { p ->
+            val targetY = statusInset + dp(SkydiveState.islandOffsetDp(service))
+            if (p.y != targetY && island.parent != null) {
+                p.y = targetY
+                wm.updateViewLayout(island, p)
+            }
+        }
+        if (text.isNullOrBlank()) {
+            island.visibility = View.GONE
+            return
+        }
+        dotBg.setColor(if (isLiveDot) 0xFF34C759.toInt() else 0xFF3D7BFF.toInt())
         status.maxLines = SkydiveState.bannerMaxLines(service)
         status.text = text
-        status.visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+        island.visibility = View.VISIBLE
     }
 
     fun setMic(available: Boolean, muted: Boolean) = Unit
@@ -154,15 +203,8 @@ internal class SkydiveOverlay(
 
     fun hidePointer() = pointer.hide()
 
-    fun keyboardTop(top: Int?) {
-        val p = dockParams ?: return
-        val screen = wm.maximumWindowMetrics.bounds.height()
-        val lift = if (top != null && top in 1 until screen) maxOf(navInset, screen - top) else navInset
-        val y = lift + dp(10)
-        if (p.y == y) return
-        p.y = y
-        wm.updateViewLayout(dock, p)
-    }
+    /** Dynamic Island lives below the front camera cutout, so the keyboard never covers it. */
+    fun keyboardTop(top: Int?) = Unit
 
     fun clearWay(x: Float, y: Float, x2: Float = x, y2: Float = y, then: (open: Boolean) -> Unit) {
         then(!closed)

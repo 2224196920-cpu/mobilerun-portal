@@ -267,32 +267,43 @@ class SkydiveCard(private val activity: Activity) {
                 SkydiveVoice.previewVoiceAsync(app, "你好，我是当前选择的本地朗读声音。")
             }
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
-        hint("说明：ChatGPT 实时云端通话音色由 OpenAI 账号决定（官方无 Avani 音色，如需切换请去 ChatGPT 官方 App 语音设置）；上面控制的是本机朗读屏幕文字的声音，如觉重复可直接关掉上面开关。")
+        hint("说明：你账号当前云端通话音色是 Maple（好听自然）。上面开关只控制本机朗读屏幕文字的声音；若觉得和 Maple 重复，直接关掉上方开关即可纯享 Maple。")
 
-        // 3. Screen text & anti-clutter (#2 & #8)
-        section("屏幕文字与防遮挡")
-        toggle("显示常驻“正在聆听”状态条", SkydiveState.showStandingStatus(app)) {
+        // 3. Dynamic Island & anti-clutter (#2 & #8)
+        section("灵动岛（前镜头下方）")
+        toggle("无新消息时显示“聆听中”绿点", SkydiveState.showStandingStatus(app)) {
             SkydiveState.setShowStandingStatus(app, it)
         }
         val bDurs = SkydiveState.BANNER_DURATIONS_MS
-        val bDurLabels = listOf("隐藏", "1.5 秒", "2.5 秒（推荐）", "4 秒", "6 秒", "10 秒")
-        fun durLabel(ms: Long) = if (ms <= 0L) "隐藏" else "${ms / 1000.0} 秒"
-        pickerRow("底部提示停留时间", durLabel(SkydiveState.bannerDurationMs(app))) { tv ->
-            showChoice("底部提示停留时间", bDurs, bDurLabels, SkydiveState.bannerDurationMs(app)) { v, l ->
+        val bDurLabels = listOf("常驻直到下一条（推荐）", "隐藏", "2.5 秒", "5 秒", "10 秒", "30 秒")
+        fun durLabel(ms: Long) = when {
+            ms < 0L -> "常驻直到下一条"
+            ms == 0L -> "隐藏"
+            else -> "${ms / 1000.0} 秒"
+        }
+        pickerRow("灵动岛文字停留时间", durLabel(SkydiveState.bannerDurationMs(app))) { tv ->
+            showChoice("灵动岛文字停留时间", bDurs, bDurLabels, SkydiveState.bannerDurationMs(app)) { v, l ->
                 SkydiveState.setBannerDurationMs(app, v); tv.text = l
             }
         }
         val bLines = SkydiveState.BANNER_MAX_LINES
         val bLineLabels = bLines.map { "$it 行" }
-        pickerRow("底部提示最大行数", "${SkydiveState.bannerMaxLines(app)} 行") { tv ->
-            showChoice("底部提示最大行数", bLines, bLineLabels, SkydiveState.bannerMaxLines(app)) { v, l ->
+        pickerRow("灵动岛行数", "${SkydiveState.bannerMaxLines(app)} 行") { tv ->
+            showChoice("灵动岛行数", bLines, bLineLabels, SkydiveState.bannerMaxLines(app)) { v, l ->
                 SkydiveState.setBannerMaxLines(app, v); tv.text = l
             }
         }
+        val offsets = SkydiveState.ISLAND_OFFSETS_DP
+        val offsetLabels = offsets.map { "${it} dp" }
+        pickerRow("前镜头下方间距", "${SkydiveState.islandOffsetDp(app)} dp") { tv ->
+            showChoice("前镜头下方间距", offsets, offsetLabels, SkydiveState.islandOffsetDp(app)) { v, l ->
+                SkydiveState.setIslandOffsetDp(app, v); tv.text = l
+            }
+        }
         val nModes = SkydiveState.NOTE_MODES
-        val nModeLabels = listOf("关闭文字标注", "仅保留1条自动消失（推荐）", "保留（最多3条）")
-        pickerRow("屏幕气泡标注模式", nModeLabels.getOrElse(nModes.indexOf(SkydiveState.noteMode(app))) { "自动" }) { tv ->
-            showChoice("屏幕气泡标注模式", nModes, nModeLabels, SkydiveState.noteMode(app)) { v, l ->
+        val nModeLabels = listOf("合并进灵动岛（推荐）", "关闭文字标注", "单独1条自动消失", "保留（最多3条）")
+        pickerRow("屏幕文字标注模式", nModeLabels.getOrElse(nModes.indexOf(SkydiveState.noteMode(app))) { "灵动岛" }) { tv ->
+            showChoice("屏幕文字标注模式", nModes, nModeLabels, SkydiveState.noteMode(app)) { v, l ->
                 SkydiveState.setNoteMode(app, v); tv.text = l
             }
         }

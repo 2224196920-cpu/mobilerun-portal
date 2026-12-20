@@ -49,6 +49,7 @@ internal class Annotations(context: Context) : View(context) {
 
     /** Space at the top (status bar) where nothing is drawn. */
     var reservedTop = 0f
+    var onIslandNote: ((String) -> Unit)? = null
 
     val isEmpty get() = marks.isEmpty()
 
@@ -103,6 +104,10 @@ internal class Annotations(context: Context) : View(context) {
     fun note(text: String, x: Float, y: Float, color: Int, size: Float) {
         val mode = SkydiveState.noteMode(context)
         if (mode == "off") return
+        if (mode == "island") {
+            onIslandNote?.invoke(text)
+            return
+        }
 
         val compactSize = size.coerceIn(11 * density, 14 * density)
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {

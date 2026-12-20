@@ -51,9 +51,10 @@ internal object SkydiveState {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     val EFFORTS = listOf("low", "medium", "high")
-    val BANNER_DURATIONS_MS = listOf(0L, 1500L, 2500L, 4000L, 6000L, 10000L)
+    val BANNER_DURATIONS_MS = listOf(-1L, 0L, 2500L, 5000L, 10000L, 30000L)
     val BANNER_MAX_LINES = listOf(1, 2, 3, 5)
-    val NOTE_MODES = listOf("off", "auto", "keep")
+    val NOTE_MODES = listOf("island", "off", "auto", "keep")
+    val ISLAND_OFFSETS_DP = listOf(0, 2, 6, 12, 20)
     val NOTE_DURATIONS_MS = listOf(1500L, 3000L, 5000L, 8000L)
     val POINTER_SCALES = listOf(0f, 0.40f, 0.60f, 1.15f)
     val POINTER_ALPHAS = listOf(50, 90, 150, 255)
@@ -73,22 +74,22 @@ internal object SkydiveState {
 
     // Overlay / captions (minimal defaults so screen stays clean!)
     fun showStandingStatus(context: Context): Boolean =
-        prefs(context).getBoolean("overlay_standing_status", false)
+        prefs(context).getBoolean("overlay_standing_status", true)
     fun setShowStandingStatus(context: Context, value: Boolean) =
         prefs(context).edit().putBoolean("overlay_standing_status", value).apply()
 
     fun bannerDurationMs(context: Context): Long =
-        prefs(context).getLong("overlay_banner_ms", 2500L)
+        prefs(context).getLong("overlay_banner_ms", -1L)
     fun setBannerDurationMs(context: Context, value: Long) =
         prefs(context).edit().putLong("overlay_banner_ms", value).apply()
 
     fun bannerMaxLines(context: Context): Int =
-        prefs(context).getInt("overlay_banner_lines", 2).coerceIn(1, 5)
+        prefs(context).getInt("overlay_banner_lines", 1).coerceIn(1, 5)
     fun setBannerMaxLines(context: Context, value: Int) =
         prefs(context).edit().putInt("overlay_banner_lines", value.coerceIn(1, 5)).apply()
 
     fun noteMode(context: Context): String =
-        prefs(context).getString("overlay_note_mode", "auto")?.takeIf { it in NOTE_MODES } ?: "auto"
+        prefs(context).getString("overlay_note_mode", "island")?.takeIf { it in NOTE_MODES } ?: "island"
     fun setNoteMode(context: Context, value: String) =
         prefs(context).edit().putString("overlay_note_mode", value).apply()
 
@@ -99,6 +100,11 @@ internal object SkydiveState {
 
     fun showStrokes(context: Context): Boolean =
         prefs(context).getBoolean("overlay_show_strokes", true)
+    fun islandOffsetDp(context: Context): Int =
+        prefs(context).getInt("island_offset_dp", 2).coerceIn(0, 40)
+    fun setIslandOffsetDp(context: Context, value: Int) =
+        prefs(context).edit().putInt("island_offset_dp", value.coerceIn(0, 40)).apply()
+
     fun setShowStrokes(context: Context, value: Boolean) =
         prefs(context).edit().putBoolean("overlay_show_strokes", value).apply()
 
