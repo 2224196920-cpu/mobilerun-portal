@@ -123,8 +123,9 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
         val turn = reply.generation
         val preferredVoice = SkydiveState.ttsVoiceName(app)
         val language = languageOf(text)
-        // If user explicitly picked a system voice, always use system TTS so their voice choice is respected!
-        if (preferredVoice.isEmpty()) {
+        val isZhText = language?.language == "zh"
+        // For Chinese replies or when user picked a system voice, use system TTS (never Phonon English).
+        if (preferredVoice.isEmpty() && !isZhText) {
             loadPhonon()
             val p = phonon
             if (p != null && ReplyLanguage.forPhonon(language, text)) {
@@ -244,6 +245,12 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
     }
 
     private fun languageOf(text: String): Locale? {
+        // Guard short Chinese replies (e.g. "好的") so TextClassifier never misroutes them to Korean/Japanese.
+        val hasCjk = text.any { it in '\u4E00'..'\u9FFF' }
+        val hasHangul = text.any { it in '\uAC00'..'\uD7AF' || it in '\u1100'..'\u11FF' }
+        val hasKana = text.any { it in '\u3040'..'\u30FF' }
+        if (hasCjk && !hasHangul && !hasKana) return Locale.SIMPLIFIED_CHINESE
+
         val guesses = runCatching {
             val classifier = app.getSystemService(TextClassificationManager::class.java)?.textClassifier
             val result = classifier?.detectLanguage(TextLanguage.Request.Builder(text).build())
@@ -286,9 +293,16 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
             if (chosenName.isNotEmpty()) {
                 val chosen = runCatching { tts.voices?.firstOrNull { it.name == chosenName } }.getOrNull()
                 if (chosen != null) {
-                    tts.voice = chosen
-                    Log.d(TAG, "System voice chosen=${chosen.name} (${chosen.locale.toLanguageTag()})")
-                    return
+                    val replyLang = language?.language
+                    val voiceLang = chosen.locale?.language
+                    val sameLang = replyLang == null || voiceLang == replyLang ||
+                        (replyLang == "zh" && voiceLang == "cmn")
+                    if (sameLang) {
+                        tts.voice = chosen
+                        Log.d(TAG, "System voice chosen=${chosen.name} (${chosen.locale.toLanguageTag()})")
+                        return
+                    }
+                    Log.w(TAG, "Voice mismatch blocked: chosen=${chosen.name} ($voiceLang) vs reply=$replyLang; falling back")
                 }
             }
             if (language != null && tts.isLanguageAvailable(language) >= SystemTts.LANG_AVAILABLE) {
@@ -299,11 +313,11 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
             }
         }
 
-        /** Enumerates installed TTS voices on background thread (Chinese & English prioritized). */
+        /** Enumerates installed Chinese TTS voices only so foreign voices (e.g. Korean) cannot be picked by mistake. */
         fun listSystemVoicesAsync(context: Context, onReady: (List<VoiceOption>) -> Unit) {
             val app = context.applicationContext
             thread(name = "ListVoices", isDaemon = true) {
-                val options = mutableListOf(VoiceOption("", "自动（跟随回复语言）"))
+                val options = mutableListOf(VoiceOption("", "自动（跟随回复语言，推荐中文）"))
                 var tts: SystemTts? = null
                 try {
                     val latch = CountDownLatch(1)
@@ -311,23 +325,17 @@ internal class SkydiveVoice(context: Context, private val speaking: (Boolean) ->
                     tts = SystemTts(app) { s -> ok = s == SystemTts.SUCCESS; latch.countDown() }
                     if (latch.await(5, TimeUnit.SECONDS) && ok) {
                         val all = runCatching { tts?.voices?.toList().orEmpty() }.getOrDefault(emptyList())
-                        val sorted = all
-                            .filter { it.locale != null }
+                        val zhVoices = all
+                            .filter { it.locale != null && (it.locale.language == "zh" || it.locale.language == "cmn") }
                             .sortedWith(
                                 compareBy<android.speech.tts.Voice>(
-                                    { v ->
-                                        when (v.locale.language) {
-                                            "zh" -> 0
-                                            "en" -> 1
-                                            else -> 2
-                                        }
-                                    },
+                                    { if (it.locale.country.equals("CN", ignoreCase = true)) 0 else 1 },
                                     { it.isNetworkConnectionRequired },
                                     { it.locale.toLanguageTag() },
                                     { it.name },
                                 ),
                             )
-                        for (v in sorted.take(40)) {
+                        for (v in zhVoices.take(40)) {
                             val tag = if (v.isNetworkConnectionRequired) "在线" else "本地"
                             val display = "${v.locale.displayName} · ${v.name.substringAfterLast('-')} [$tag]"
                             options += VoiceOption(v.name, display)

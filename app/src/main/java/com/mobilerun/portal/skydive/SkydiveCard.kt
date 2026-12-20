@@ -232,14 +232,22 @@ class SkydiveCard(private val activity: Activity) {
         toggle("朗读屏幕文字回复（本地 TTS）", SkydiveState.ttsEnabled(app)) {
             SkydiveState.setTtsEnabled(app, it)
         }
-        val curVoiceLabel = SkydiveState.ttsVoiceName(app).ifEmpty { "自动（跟随语言）" }
-        pickerRow("本地朗读音色", curVoiceLabel.substringAfterLast('-').take(20)) { tv ->
-            Toast.makeText(app, "正在读取手机已装音色…", Toast.LENGTH_SHORT).show()
+        // Auto-clear any stale non-Chinese saved voice so replies never speak Korean/foreign language by mistake.
+        val savedVoice = SkydiveState.ttsVoiceName(app)
+        if (savedVoice.isNotEmpty() && !savedVoice.startsWith("zh", ignoreCase = true) && !savedVoice.startsWith("cmn", ignoreCase = true)) {
+            SkydiveState.setTtsVoiceName(app, "")
+        }
+        val curVoiceLabel = SkydiveState.ttsVoiceName(app).ifEmpty { "自动（推荐中文）" }
+        pickerRow("本地中文朗读音色", curVoiceLabel.substringAfterLast('-').take(20)) { tv ->
+            Toast.makeText(app, "正在读取手机中文音色…", Toast.LENGTH_SHORT).show()
             SkydiveVoice.listSystemVoicesAsync(app) { voices ->
                 main.post {
+                    if (voices.size <= 1) {
+                        Toast.makeText(app, "当前 TTS 引擎仅提供默认中文音色；可在手机设置→文字转语音下载更多中文语音包", Toast.LENGTH_LONG).show()
+                    }
                     val ids = voices.map { it.id }
                     val labels = voices.map { it.label }
-                    showChoice("选择本地朗读音色", ids, labels, SkydiveState.ttsVoiceName(app)) { v, l ->
+                    showChoice("选择本地中文音色", ids, labels, SkydiveState.ttsVoiceName(app)) { v, l ->
                         SkydiveState.setTtsVoiceName(app, v)
                         tv.text = l.take(20)
                     }
@@ -270,7 +278,21 @@ class SkydiveCard(private val activity: Activity) {
         hint("说明：你账号当前云端通话音色是 Maple（好听自然）。上面开关只控制本机朗读屏幕文字的声音；若觉得和 Maple 重复，直接关掉上方开关即可纯享 Maple。")
 
         // 3. Dynamic Island & anti-clutter (#2 & #8)
-        section("灵动岛（前镜头下方）")
+        section("灵动岛（前镜头真灵动岛）")
+        val posVals = SkydiveState.ISLAND_POSITIONS
+        val posLabels = listOf("镜头两侧（真灵动岛，推荐）", "前镜头下方")
+        pickerRow("灵动岛位置", posLabels.getOrElse(posVals.indexOf(SkydiveState.islandPosition(app))) { "镜头两侧" }) { tv ->
+            showChoice("灵动岛位置", posVals, posLabels, SkydiveState.islandPosition(app)) { v, l ->
+                SkydiveState.setIslandPosition(app, v); tv.text = l
+            }
+        }
+        val longVals = SkydiveState.ISLAND_LONG_MODES
+        val longLabels = listOf("自动翻页看全文（推荐）", "逐字滚动看全文", "仅显示开头")
+        pickerRow("长回复显示方式", longLabels.getOrElse(longVals.indexOf(SkydiveState.islandLongMode(app))) { "自动翻页" }) { tv ->
+            showChoice("长回复显示方式", longVals, longLabels, SkydiveState.islandLongMode(app)) { v, l ->
+                SkydiveState.setIslandLongMode(app, v); tv.text = l
+            }
+        }
         toggle("无新消息时显示“聆听中”绿点", SkydiveState.showStandingStatus(app)) {
             SkydiveState.setShowStandingStatus(app, it)
         }

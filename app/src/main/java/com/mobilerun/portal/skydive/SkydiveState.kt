@@ -54,6 +54,8 @@ internal object SkydiveState {
     val BANNER_DURATIONS_MS = listOf(-1L, 0L, 2500L, 5000L, 10000L, 30000L)
     val BANNER_MAX_LINES = listOf(1, 2, 3, 5)
     val NOTE_MODES = listOf("island", "off", "auto", "keep")
+    val ISLAND_POSITIONS = listOf("camera", "below")
+    val ISLAND_LONG_MODES = listOf("page", "scroll", "clip")
     val ISLAND_OFFSETS_DP = listOf(0, 2, 6, 12, 20)
     val NOTE_DURATIONS_MS = listOf(1500L, 3000L, 5000L, 8000L)
     val POINTER_SCALES = listOf(0f, 0.40f, 0.60f, 1.15f)
@@ -100,6 +102,16 @@ internal object SkydiveState {
 
     fun showStrokes(context: Context): Boolean =
         prefs(context).getBoolean("overlay_show_strokes", true)
+    fun islandPosition(context: Context): String =
+        prefs(context).getString("island_position", "camera")?.takeIf { it in ISLAND_POSITIONS } ?: "camera"
+    fun setIslandPosition(context: Context, value: String) =
+        prefs(context).edit().putString("island_position", value).apply()
+
+    fun islandLongMode(context: Context): String =
+        prefs(context).getString("island_long_mode", "page")?.takeIf { it in ISLAND_LONG_MODES } ?: "page"
+    fun setIslandLongMode(context: Context, value: String) =
+        prefs(context).edit().putString("island_long_mode", value).apply()
+
     fun islandOffsetDp(context: Context): Int =
         prefs(context).getInt("island_offset_dp", 2).coerceIn(0, 40)
     fun setIslandOffsetDp(context: Context, value: Int) =
