@@ -170,8 +170,9 @@ class SkydiveMemoryActivity : AppCompatActivity() {
             background = cardBg(Color.WHITE, 0x1F000000)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
+        val autoTag = if (!SkydiveState.memoryRequireApproval(this)) "AI 自动记录已开" else "需手动同意"
         val header = TextView(this).apply {
-            text = "AES-256-GCM 硬件加密 · 仅存本机"
+            text = "AES-256-GCM 硬件加密 · 仅存本机 · $autoTag"
             setTextColor(0xFF1F6F43.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
@@ -270,13 +271,13 @@ class SkydiveMemoryActivity : AppCompatActivity() {
             "尚未在通话中注入（点击首页「开始通话」后读取并写入这里）"
         }
         summaryText.text =
-            "已批准 ${data.items.size} 条 · 待同意 ${data.pending.size} 条 · 历次会话 ${data.sessions.size} 场 · 轨迹 ${data.actions.size} 条 · APP $appCount 个\n$lastInj"
+            "已存 ${data.items.size} 条 · 待审 ${data.pending.size} 条 · 历次会话 ${data.sessions.size} 场 · 轨迹 ${data.actions.size} 条 · APP $appCount 个\n$lastInj"
 
         // Tabs
         tabContainer.removeAllViews()
         val tabs = listOf(
             FILTER_ALL to "全部",
-            FILTER_PENDING to "待同意(${data.pending.size})",
+            FILTER_PENDING to "待审(${data.pending.size})",
             SkydiveMemory.CAT_PREF to "偏好",
             SkydiveMemory.CAT_APP to "常用APP",
             SkydiveMemory.CAT_WORKFLOW to "操作习惯",
@@ -358,7 +359,7 @@ class SkydiveMemoryActivity : AppCompatActivity() {
                 .filter { matches(it.text) || matches(SkydiveMemory.categoryLabel(it.category)) }
                 .sortedWith(compareByDescending<SkydiveMemory.MemoryItem> { it.pinned }.thenByDescending { it.ts })
             if (items.isNotEmpty()) {
-                addSectionTitle("已批准记忆（${items.size}）")
+                addSectionTitle("已存记忆（${items.size}）")
                 for (it in items) addMemoryItemCard(it)
             }
         }
@@ -400,7 +401,7 @@ class SkydiveMemoryActivity : AppCompatActivity() {
 
         if (listContainer.childCount == 0) {
             listContainer.addView(TextView(this).apply {
-                text = "当前分类暂无记录。\n点上方「+ 新增」可手动录入偏好、常用 APP 别名或操作规则。"
+                text = "当前分类暂无记录。\nAI 会在通话中自动记住关键内容；如缺什么，直接说“记住：……”或点上方「+ 新增」。"
                 setTextColor(0xFF777777.toInt())
                 gravity = Gravity.CENTER
                 setPadding(dp(16), dp(36), dp(16), dp(36))

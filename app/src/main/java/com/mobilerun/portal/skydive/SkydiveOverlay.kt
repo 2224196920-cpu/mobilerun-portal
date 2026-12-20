@@ -135,6 +135,9 @@ internal class SkydiveOverlay(
 
     private fun startDotPulse() {
         dotPulse?.cancel()
+        dotPulse = null
+        dot.alpha = 1f
+        if (!ValueAnimator.areAnimatorsEnabled()) return
         dotPulse = ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0.35f).apply {
             duration = 950L
             repeatMode = ValueAnimator.REVERSE

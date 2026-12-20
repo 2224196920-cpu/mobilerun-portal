@@ -71,7 +71,7 @@ class SkydiveCard(private val activity: Activity) {
             val items = snap?.items?.size ?: 0
             val sess = snap?.sessions?.size ?: 0
             binding.skydiveMemoryBtn.text = if (pending > 0) {
-                "记忆中心（待同意 $pending · 已存 $items · 会话 $sess）"
+                "记忆中心（待审 $pending · 已存 $items · 会话 $sess）"
             } else {
                 "记忆中心（已存 $items · 会话 $sess）"
             }
@@ -341,7 +341,7 @@ class SkydiveCard(private val activity: Activity) {
         // 5. Memory & Security (#3, #5, #6, #9)
         section("本地加密记忆与安全")
         root.addView(Button(activity).apply {
-            text = "打开记忆中心（查看 / 审批 / 编辑 / 导出）"
+            text = "打开记忆中心（查看 / 编辑 / 导出 / 审批）"
             isAllCaps = false
             setOnClickListener {
                 activity.startActivity(Intent(activity, SkydiveMemoryActivity::class.java))
@@ -350,9 +350,10 @@ class SkydiveCard(private val activity: Activity) {
         toggle("启动通话时注入本地记忆", SkydiveState.memoryEnabled(app)) {
             SkydiveState.setMemoryEnabled(app, it)
         }
-        toggle("新增自动记忆前先征求我的同意", SkydiveState.memoryRequireApproval(app)) {
-            SkydiveState.setMemoryRequireApproval(app, it)
+        toggle("AI 自动保存新记忆（无需逐条点同意）", !SkydiveState.memoryRequireApproval(app)) {
+            SkydiveState.setMemoryRequireApproval(app, !it)
         }
+        hint("默认自动保存历次会话、偏好与回复；缺什么可在通话里直接说“记住……”，AI 确认“已记住：……”后会自动置顶。敏感信息仍会自动拦截。")
         toggle("自动记录 AI 回复与会话摘要", SkydiveState.memoryAutoLog(app)) {
             SkydiveState.setMemoryAutoLog(app, it)
         }

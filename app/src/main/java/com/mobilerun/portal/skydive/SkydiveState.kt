@@ -167,7 +167,7 @@ internal object SkydiveState {
         prefs(context).edit().putBoolean("memory_auto_log", value).apply()
 
     fun memoryRequireApproval(context: Context): Boolean =
-        prefs(context).getBoolean("memory_require_approval", true)
+        prefs(context).getBoolean("memory_require_approval", false)
     fun setMemoryRequireApproval(context: Context, value: Boolean) =
         prefs(context).edit().putBoolean("memory_require_approval", value).apply()
 

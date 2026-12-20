@@ -39,10 +39,13 @@ internal object SkydiveMemory {
 
     const val MAX_ITEM_CHARS = 800
     const val MAX_PENDING_ITEMS = 60
+    const val MAX_AUTO_REPLIES = 60
     const val MAX_SESSION_ITEMS = 30
     const val MAX_ACTION_ITEMS = 80
     const val MAX_PROMPT_CHARS = 7600
     private const val BUDGET_APPROVED = 2800
+    private const val BUDGET_AUTO_REPLY = 900
+    private const val MAX_PROMPT_AUTO_REPLIES = 10
     private const val BUDGET_SESSIONS = 2200
     private const val BUDGET_APPS = 1400
     private const val BUDGET_ACTIONS = 1200
@@ -50,7 +53,9 @@ internal object SkydiveMemory {
     private const val SESSION_GAP_MS = 10 * 60_000L
 
     private const val HEADER =
-        "以下是仅保存在本机加密库中的用户记忆（含多个历史会话日期、已批准偏好、APP清单与最近操作轨迹），仅供本次会话背景参考。现在不要操作屏幕，也不要逐条复述这些内容；简短回应“好的”并等待我的指令。"
+        "以下是仅保存在本机加密库中的用户记忆（含历次会话日期、偏好规则、APP清单与最近操作轨迹），仅供本次会话背景参考。现在不要操作屏幕，也不要逐条复述这些内容；简短回应“好的”并等待我的指令。之后若用户说“记住……”或纠正/补充个人偏好、常用APP别名、操作习惯，请用“已记住：<精简内容>”确认，系统会自动置顶保存到本机加密库（严禁记录密码、验证码、密钥或银行卡号等敏感信息）；如信息有更新，以日期最新的置顶记忆为准。"
+
+    private val REMEMBER_CUE_RE = Regex("""(?:已记住|记住了|已帮你记住|已更新记忆|已更新偏好)\s*[:：]\s*([^。！？\n]{2,200})""")
 
     private val IGNORE_SWITCH_PKGS = setOf("com.android.systemui", "android")
     private val TRIVIAL_REPLIES = setOf(
@@ -100,6 +105,7 @@ internal object SkydiveMemory {
     )
 
     // In-memory live session tracking
+    @Volatile private var activeSessionId: String = ""
     @Volatile private var activeSessionStartMs: Long = 0L
     private val activeSessionApps = LinkedHashSet<String>()
     private val activeSessionReplies = mutableListOf<String>()
@@ -521,10 +527,48 @@ internal object SkydiveMemory {
         saveLocked(context, VaultData())
     }
 
+    internal fun extractPinnedFact(safeText: String): String? =
+        REMEMBER_CUE_RE.find(safeText)?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', '。', '!', '！', ';', '；')?.take(MAX_ITEM_CHARS)?.takeIf { it.length >= 2 }
+
     // --- Live Session Hooks ---
+
+    private fun syncActiveSessionLocked(data: VaultData, endTs: Long) {
+        if (activeSessionStartMs <= 0L) return
+        if (activeSessionReplies.isEmpty() && activeSessionActions == 0) return
+        if (activeSessionId.isEmpty()) activeSessionId = UUID.randomUUID().toString()
+        val rec = SessionRecord(
+            id = activeSessionId,
+            startTs = activeSessionStartMs,
+            endTs = endTs,
+            apps = activeSessionApps.take(8),
+            replies = activeSessionReplies.takeLast(5),
+            actionCount = activeSessionActions,
+        )
+        val idx = data.sessions.indexOfFirst { it.id == activeSessionId }
+        if (idx >= 0) {
+            data.sessions[idx] = rec
+        } else {
+            data.sessions += rec
+            while (data.sessions.size > MAX_SESSION_ITEMS) data.sessions.removeAt(0)
+        }
+    }
+
+    private fun trimAutoRepliesLocked(data: VaultData) {
+        var autoCount = data.items.count { it.category == CAT_REPLY && !it.pinned }
+        if (autoCount <= MAX_AUTO_REPLIES) return
+        val iter = data.items.iterator()
+        while (iter.hasNext() && autoCount > MAX_AUTO_REPLIES) {
+            val it = iter.next()
+            if (it.category == CAT_REPLY && !it.pinned) {
+                iter.remove()
+                autoCount--
+            }
+        }
+    }
 
     @Synchronized
     fun beginSession() {
+        activeSessionId = UUID.randomUUID().toString()
         activeSessionStartMs = System.currentTimeMillis()
         activeSessionApps.clear()
         activeSessionReplies.clear()
@@ -535,9 +579,12 @@ internal object SkydiveMemory {
     fun endSession(context: Context) {
         val start = activeSessionStartMs
         if (start <= 0L) return
-        activeSessionStartMs = 0L
         val end = System.currentTimeMillis()
-        if (activeSessionReplies.isEmpty() && activeSessionActions == 0) return
+        if (activeSessionReplies.isEmpty() && activeSessionActions == 0) {
+            activeSessionId = ""
+            activeSessionStartMs = 0L
+            return
+        }
 
         val data = loadLocked(context)
         val appsList = activeSessionApps.take(8)
@@ -552,17 +599,11 @@ internal object SkydiveMemory {
             data.pending += PendingItem(UUID.randomUUID().toString(), CAT_SESSION, MemoryPrivacy.redact(summary), end, "会话结束自动汇总")
             while (data.pending.size > MAX_PENDING_ITEMS) data.pending.removeAt(0)
         } else {
-            data.sessions += SessionRecord(
-                id = UUID.randomUUID().toString(),
-                startTs = start,
-                endTs = end,
-                apps = appsList,
-                replies = repsList,
-                actionCount = activeSessionActions,
-            )
-            while (data.sessions.size > MAX_SESSION_ITEMS) data.sessions.removeAt(0)
+            syncActiveSessionLocked(data, end)
         }
         saveLocked(context, data)
+        activeSessionId = ""
+        activeSessionStartMs = 0L
         activeSessionApps.clear()
         activeSessionReplies.clear()
         activeSessionActions = 0
@@ -571,19 +612,51 @@ internal object SkydiveMemory {
     @Synchronized
     fun recordReply(context: Context, raw: String): Boolean {
         if (!SkydiveState.memoryEnabled(context) || !SkydiveState.memoryAutoLog(context)) return false
-        val safe = MemoryPrivacy.redact(normalize(raw))
         if (MemoryPrivacy.isHardBlocked(raw)) return false
+        val safe = MemoryPrivacy.redact(normalize(raw))
         val data = loadLocked(context)
+        val now = System.currentTimeMillis()
+        val requireApproval = SkydiveState.memoryRequireApproval(context)
+
+        // Promote explicit AI confirmations ("已记住：...") straight into pinned preference memory
+        val cueFact = extractPinnedFact(safe)
+        if (cueFact != null && !MemoryPrivacy.isHardBlocked(cueFact)) {
+            val safeFact = MemoryPrivacy.redact(normalize(cueFact))
+            if (requireApproval) {
+                data.pending += PendingItem(UUID.randomUUID().toString(), CAT_PREF, safeFact, now, "AI 记住待确认")
+                while (data.pending.size > MAX_PENDING_ITEMS) data.pending.removeAt(0)
+            } else {
+                val existingIdx = data.items.indexOfFirst {
+                    it.category != CAT_REPLY && normalize(it.text).equals(safeFact, ignoreCase = true)
+                }
+                if (existingIdx >= 0) {
+                    data.items[existingIdx] = data.items[existingIdx].copy(pinned = true, ts = now)
+                } else {
+                    data.items += MemoryItem(UUID.randomUUID().toString(), CAT_PREF, safeFact, now, pinned = true)
+                }
+            }
+            if (activeSessionStartMs > 0L) {
+                activeSessionReplies += "已记住：$safeFact".take(120)
+                if (!requireApproval) syncActiveSessionLocked(data, now)
+            }
+            saveLocked(context, data)
+            return true
+        }
+
         val last = data.pending.lastOrNull()?.text ?: data.items.lastOrNull { it.category == CAT_REPLY }?.text
         if (!shouldRecordReply(safe, last)) return false
         val clipped = safe.take(200)
-        if (activeSessionStartMs > 0L) activeSessionReplies += clipped.take(120)
+        if (activeSessionStartMs > 0L) {
+            activeSessionReplies += clipped.take(120)
+            if (!requireApproval) syncActiveSessionLocked(data, now)
+        }
 
-        if (SkydiveState.memoryRequireApproval(context)) {
-            data.pending += PendingItem(UUID.randomUUID().toString(), CAT_REPLY, clipped, System.currentTimeMillis(), "AI 回复待确认")
+        if (requireApproval) {
+            data.pending += PendingItem(UUID.randomUUID().toString(), CAT_REPLY, clipped, now, "AI 回复待确认")
             while (data.pending.size > MAX_PENDING_ITEMS) data.pending.removeAt(0)
         } else {
-            data.items += MemoryItem(UUID.randomUUID().toString(), CAT_REPLY, clipped, System.currentTimeMillis(), pinned = false)
+            data.items += MemoryItem(UUID.randomUUID().toString(), CAT_REPLY, clipped, now, pinned = false)
+            trimAutoRepliesLocked(data)
         }
         saveLocked(context, data)
         return true
@@ -596,7 +669,10 @@ internal object SkydiveMemory {
         val data = loadLocked(context)
         val now = System.currentTimeMillis()
         appendCoalescedAction(data.actions, now, safe)
-        if (activeSessionStartMs > 0L) activeSessionActions++
+        if (activeSessionStartMs > 0L) {
+            activeSessionActions++
+            if (!SkydiveState.memoryRequireApproval(context)) syncActiveSessionLocked(data, now)
+        }
         saveLocked(context, data)
         return true
     }
@@ -678,16 +754,34 @@ internal object SkydiveMemory {
         val includeApps = SkydiveState.memoryAppsEnabled(context)
         val includeActions = SkydiveState.memoryActionsEnabled(context)
 
-        // 1. Approved / pinned items (pinned first, newest first)
+        // 1. Pinned & core preference items first, then recent auto-saved replies (capped so replies never crowd out preferences)
         val approved = data.items
-            .sortedWith(compareByDescending<MemoryItem> { it.pinned }.thenByDescending { it.ts })
+            .sortedWith(
+                compareByDescending<MemoryItem> { it.pinned }
+                    .thenByDescending { it.category != CAT_REPLY }
+                    .thenByDescending { it.ts },
+            )
         val approvedLines = mutableListOf<String>()
         var usedA = 0
+        var usedAutoReply = 0
+        var autoReplyCount = 0
         for (it in approved) {
-            val line = "- [${categoryLabel(it.category)}] ${it.text}"
+            val isAutoReply = !it.pinned && it.category == CAT_REPLY
+            val line = if (isAutoReply) {
+                "- [AI回复 ${fmtDateTime(it.ts)}] ${it.text}"
+            } else {
+                "- [${categoryLabel(it.category)} ${fmtDateTime(it.ts)}] ${it.text}"
+            }
+            if (isAutoReply && (autoReplyCount >= MAX_PROMPT_AUTO_REPLIES || usedAutoReply + line.length + 1 > BUDGET_AUTO_REPLY)) {
+                continue
+            }
             if (usedA + line.length + 1 > BUDGET_APPROVED && approvedLines.isNotEmpty()) break
             approvedLines += line
             usedA += line.length + 1
+            if (isAutoReply) {
+                usedAutoReply += line.length + 1
+                autoReplyCount++
+            }
         }
 
         // 2. Multi-session summaries WITH DATES (newest 10 sessions, oldest→newest for chronological reading!)
@@ -727,7 +821,7 @@ internal object SkydiveMemory {
         fun compose(): String = buildString {
             append(HEADER)
             if (approvedLines.isNotEmpty()) {
-                append("\n\n【固定偏好与已批准记忆(${approvedLines.size}条)】\n")
+                append("\n\n【已存偏好与自动记忆(${approvedLines.size}条)】\n")
                 append(approvedLines.joinToString("\n"))
             }
             if (sessionLines.isNotEmpty()) {
@@ -760,7 +854,7 @@ internal object SkydiveMemory {
             prompt = compose()
         }
         prompt = prompt.take(MAX_PROMPT_CHARS)
-        val stats = "已批准${approvedLines.size}条 · 历史会话${sessionLines.size}场 · 轨迹${actionLines.size}条 · APP${appsList.size}个"
+        val stats = "已存${approvedLines.size}条 · 历史会话${sessionLines.size}场 · 轨迹${actionLines.size}条 · APP${appsList.size}个"
         return prompt to stats
     }
 
