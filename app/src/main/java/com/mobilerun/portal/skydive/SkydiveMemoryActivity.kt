@@ -459,21 +459,21 @@ class SkydiveMemoryActivity : AppCompatActivity() {
         listContainer.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
     }
 
-    private fun addMemoryItemCard(it: SkydiveMemory.MemoryItem) {
+    private fun addMemoryItemCard(item: SkydiveMemory.MemoryItem) {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardBg(Color.WHITE, if (it.pinned) 0xFF2E5BFF.toInt() else 0x1A000000)
+            background = cardBg(Color.WHITE, if (item.pinned) 0xFF2E5BFF.toInt() else 0x1A000000)
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            setOnClickListener { showAddOrEditDialog(it) }
+            setOnClickListener { showAddOrEditDialog(item) }
         }
-        val tag = "${if (it.pinned) "📌置顶 · " else ""}${SkydiveMemory.categoryLabel(it.category)} · ${SkydiveMemory.fmtDateTime(it.ts)}"
+        val tag = "${if (item.pinned) "📌置顶 · " else ""}${SkydiveMemory.categoryLabel(item.category)} · ${SkydiveMemory.fmtDateTime(item.ts)}"
         card.addView(TextView(this).apply {
             text = tag
-            setTextColor(if (it.pinned) 0xFF2E5BFF.toInt() else 0xFF666666.toInt())
+            setTextColor(if (item.pinned) 0xFF2E5BFF.toInt() else 0xFF666666.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         })
         card.addView(TextView(this).apply {
-            text = it.text
+            text = item.text
             setTextColor(0xFF222222.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, dp(3), 0, 0)
