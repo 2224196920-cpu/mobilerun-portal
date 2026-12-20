@@ -173,7 +173,7 @@ internal class SkydiveOverlay(
             showIsland(if (SkydiveState.showStandingStatus(service)) persistent else null, isLiveDot = true)
             return
         }
-        val clean = text.replace(Regex("\s+"), " ").trim()
+        val clean = text.replace(Regex("\\s+"), " ").trim()
         showIsland(clean, isLiveDot = false)
         if (ms > 0L) main.postDelayed(bannerDone, ms)
     }
