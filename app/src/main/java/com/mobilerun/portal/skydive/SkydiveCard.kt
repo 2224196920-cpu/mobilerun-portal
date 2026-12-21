@@ -25,6 +25,8 @@ import android.widget.Toast
 import androidx.appcompat.widget.SwitchCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.mobilerun.portal.R
+import android.text.InputType
+import android.widget.EditText
 import com.mobilerun.portal.databinding.ViewSkydiveCardBinding
 import kotlin.math.roundToInt
 
@@ -34,6 +36,7 @@ class SkydiveCard(private val activity: Activity) {
     private val main = Handler(Looper.getMainLooper())
     private val app = activity.applicationContext
     private val listener: (SkydiveState.Phase) -> Unit = { render() }
+    private val geminiListener: (GeminiState.Phase) -> Unit = { render() }
 
     val supported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
@@ -43,7 +46,10 @@ class SkydiveCard(private val activity: Activity) {
         binding.skydiveMemoryBtn.setOnClickListener {
             activity.startActivity(Intent(activity, SkydiveMemoryActivity::class.java))
         }
+        binding.geminiAction.setOnClickListener { geminiAct() }
+        binding.geminiOptions.setOnClickListener { geminiOptions() }
         SkydiveState.observe(listener)
+        GeminiState.observe(geminiListener)
     }
 
     fun attachTo(container: ViewGroup) {
@@ -56,6 +62,7 @@ class SkydiveCard(private val activity: Activity) {
 
     fun release() {
         SkydiveState.forget(listener)
+        GeminiState.forget(geminiListener)
     }
 
     fun render() {
@@ -98,12 +105,193 @@ class SkydiveCard(private val activity: Activity) {
             else -> R.string.skydive_talk
         })
         binding.skydiveNote.visibility = if (SkydiveState.running) View.GONE else View.VISIBLE
+        renderGemini()
+    }
+
+    private fun renderGemini() {
+        binding.geminiRow.visibility = if (supported) View.VISIBLE else View.GONE
+        binding.geminiStatus.visibility = if (supported) View.VISIBLE else View.GONE
+        if (!supported) return
+        val hasKey = GeminiConfig.hasApiKey(app)
+        val gPhase = GeminiState.phase
+        binding.geminiAction.text = when {
+            gPhase is GeminiState.Phase.Connecting -> "停止 Gemini（连接中…）"
+            gPhase is GeminiState.Phase.Live -> "停止 Gemini 通话"
+            !hasKey -> "Gemini Live（点此配置 Key）"
+            else -> "Gemini Live · 开始通话"
+        }
+        val modelShort = GeminiConfig.model(app).removePrefix("models/")
+        binding.geminiStatus.text = when {
+            gPhase is GeminiState.Phase.Connecting -> "正在连接 $modelShort …"
+            gPhase is GeminiState.Phase.Live -> "Gemini 通话中 · 共享纯黑灵动岛与本机记忆"
+            gPhase is GeminiState.Phase.Ended -> "上次结束：${gPhase.message}"
+            hasKey -> "已加密保存 Key（${GeminiConfig.maskedKey(app)}）· $modelShort · 复用灵动岛与记忆"
+            else -> "备用实时语音控屏（硬件 AES-256 加密存 Key，点击右侧齿轮配置）"
+        }
+    }
+
+    private fun geminiAct() {
+        if (!supported) return
+        when {
+            GeminiState.running -> GeminiLiveService.stop(activity)
+            SkydiveState.running -> Toast.makeText(app, "请先停止当前 ChatGPT Skydive 通话", Toast.LENGTH_SHORT).show()
+            !GeminiConfig.hasApiKey(app) -> geminiOptions()
+            else -> activity.startActivity(Intent(activity, GeminiStartActivity::class.java))
+        }
+    }
+
+    private fun geminiOptions() {
+        val scroll = ScrollView(activity)
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), dp(8))
+        }
+        scroll.addView(root)
+
+        val keyStatus = TextView(activity).apply {
+            text = if (GeminiConfig.hasApiKey(app)) {
+                "当前 Key：已加密保存（${GeminiConfig.maskedKey(app)}）"
+            } else {
+                "当前 Key：未配置（请在 Google AI Studio 复制后粘贴下方）"
+            }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(if (GeminiConfig.hasApiKey(app)) 0xFF0F766E.toInt() else 0xFFB54708.toInt())
+        }
+        root.addView(keyStatus)
+
+        val keyInput = EditText(activity).apply {
+            hint = "粘贴 AIza... 密钥（留空则不修改）"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        root.addView(keyInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        val keyBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) }
+        }
+        keyBtnRow.addView(Button(activity).apply {
+            text = "加密保存 Key"
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                val raw = keyInput.text?.toString().orEmpty()
+                if (GeminiConfig.saveApiKey(app, raw)) {
+                    keyInput.setText("")
+                    keyStatus.text = "当前 Key：已加密保存（${GeminiConfig.maskedKey(app)}）"
+                    keyStatus.setTextColor(0xFF0F766E.toInt())
+                    Toast.makeText(app, "已用硬件 AES-256-GCM 加密保存", Toast.LENGTH_SHORT).show()
+                    renderGemini()
+                } else {
+                    Toast.makeText(app, "Key 格式太短或无效", Toast.LENGTH_SHORT).show()
+                }
+            }
+        })
+        keyBtnRow.addView(Button(activity).apply {
+            text = "清除 Key"
+            isAllCaps = false
+            setTextColor(0xFFB42318.toInt())
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+            setOnClickListener {
+                GeminiConfig.clearApiKey(app)
+                keyStatus.text = "当前 Key：已清除"
+                keyStatus.setTextColor(0xFFB54708.toInt())
+                renderGemini()
+            }
+        })
+        root.addView(keyBtnRow)
+
+        fun <T> addPicker(label: String, items: List<T>, labels: List<String>, curProvider: () -> T, onPick: (T) -> Unit) {
+            val idx = items.indexOf(curProvider()).coerceAtLeast(0)
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(0xFFF3F4F6.toInt())
+                }
+            }
+            val valTv = TextView(activity).apply {
+                text = labels[idx].substringBefore("（")
+                setTextColor(0xFF0F766E.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            row.addView(TextView(activity).apply {
+                text = label
+                setTextColor(0xFF111827.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            })
+            row.addView(valTv)
+            row.setOnClickListener {
+                val curIdx = items.indexOf(curProvider()).coerceAtLeast(0)
+                MaterialAlertDialogBuilder(activity)
+                    .setTitle(label)
+                    .setSingleChoiceItems(labels.toTypedArray(), curIdx) { dlg, which ->
+                        onPick(items[which])
+                        valTv.text = labels[which].substringBefore("（")
+                        renderGemini()
+                        dlg.dismiss()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            root.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        }
+
+        addPicker("Live 模型", GeminiConfig.MODELS, GeminiConfig.MODEL_LABELS, { GeminiConfig.model(app) }) {
+            GeminiConfig.setModel(app, it)
+        }
+        addPicker("Gemini 音色", GeminiConfig.VOICES, GeminiConfig.VOICES, { GeminiConfig.voice(app) }) {
+            GeminiConfig.setVoice(app, it)
+        }
+        addPicker("思考深度", GeminiConfig.THINKING_LEVELS, GeminiConfig.THINKING_LABELS, { GeminiConfig.thinking(app) }) {
+            GeminiConfig.setThinking(app, it)
+        }
+        addPicker("画面帧率", GeminiConfig.FRAME_INTERVALS_MS, GeminiConfig.FRAME_LABELS, { GeminiConfig.frameIntervalMs(app) }) {
+            GeminiConfig.setFrameIntervalMs(app, it)
+        }
+
+        val testResult = TextView(activity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0xFF4B5563.toInt())
+            setPadding(0, dp(8), 0, 0)
+        }
+        root.addView(Button(activity).apply {
+            text = "测试连接（仅测 Key 与模型）"
+            isAllCaps = false
+            setOnClickListener {
+                if (!supported) return@setOnClickListener
+                testResult.text = "正在握手测试…"
+                GeminiLiveService.testConnectionAsync(app) { ok, msg ->
+                    testResult.text = msg
+                    testResult.setTextColor(if (ok) 0xFF0F766E.toInt() else 0xFFB42318.toInt())
+                }
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        root.addView(testResult)
+
+        root.addView(TextView(activity).apply {
+            text = "提示：Key 只加密保存在本机 noBackup 目录，不进云备份。免费层画面/语音可能用于产品改进；遇到模型不支持报错时，可切到 Gemini 3.8 Live 或 2.5 Native Audio 再测。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(0xFF6B7280.toInt())
+            setPadding(0, dp(8), 0, 0)
+        })
+
+        MaterialAlertDialogBuilder(activity)
+            .setTitle("Gemini Live 设置")
+            .setView(scroll)
+            .setNegativeButton(R.string.skydive_close) { _, _ -> renderGemini() }
+            .show()
     }
 
     private fun act() {
         when {
             SkydiveState.signingIn -> ChatGptAccount.cancel()
             SkydiveState.running -> if (supported) SkydiveService.stop(activity)
+            GeminiState.running -> Toast.makeText(app, "请先停止当前 Gemini Live 通话", Toast.LENGTH_SHORT).show()
             !ChatGptAccount.signedIn(app) -> signIn()
             else -> activity.startActivity(Intent(activity, SkydiveStartActivity::class.java))
         }

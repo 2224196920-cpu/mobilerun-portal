@@ -102,6 +102,54 @@
             app:cornerRadius="12dp"
             app:strokeColor="@color/task_prompt_stroke" />
 
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="12dp"
+            android:layout_marginBottom="10dp"
+            android:background="@color/task_prompt_stroke" />
+
+        <LinearLayout
+            android:id="@+id/gemini_row"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/gemini_action"
+                style="@style/Widget.MaterialComponents.Button.UnelevatedButton"
+                android:layout_width="0dp"
+                android:layout_height="46dp"
+                android:layout_weight="1"
+                android:text="Gemini Live（备用 · 配置 Key）"
+                android:textAllCaps="false"
+                android:textColor="@color/mobilerun_primary_foreground"
+                android:textSize="13sp"
+                app:backgroundTint="#0F766E"
+                app:cornerRadius="12dp" />
+
+            <ImageButton
+                android:id="@+id/gemini_options"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="6dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Gemini Live 选项"
+                android:padding="10dp"
+                android:src="@drawable/settings"
+                app:tint="#0F766E" />
+
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/gemini_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textColor="@color/task_prompt_text_secondary"
+            android:textSize="11sp" />
+
         <TextView
             android:id="@+id/skydive_note"
             android:layout_width="match_parent"

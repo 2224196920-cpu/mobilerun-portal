@@ -136,6 +136,19 @@
             android:foregroundServiceType="mediaProjection|microphone" />
 
         <service
+            android:name=".skydive.GeminiLiveService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection|microphone" />
+
+        <activity
+            android:name=".skydive.GeminiStartActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="Gemini Live"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Transparent" />
+
+        <service
             android:name=".skydive.SkydiveTile"
             android:exported="true"
             android:icon="@drawable/ic_skydive"

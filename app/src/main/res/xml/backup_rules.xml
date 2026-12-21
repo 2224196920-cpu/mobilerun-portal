@@ -6,6 +6,7 @@
     <exclude domain="sharedpref" path="mobilerun_audio.xml"/>
     <exclude domain="sharedpref" path="mobilerun_chatgpt_account.xml"/>
     <exclude domain="sharedpref" path="mobilerun_skydive.xml"/>
+    <exclude domain="sharedpref" path="mobilerun_gemini.xml"/>
     <exclude domain="file" path="skydive_memory_log.jsonl"/>
     <exclude domain="database" path="mobilerun_sms.db"/>
     <exclude domain="database" path="mobilerun_sms.db-wal"/>
