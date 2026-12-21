@@ -39,28 +39,34 @@ internal object SkydiveMemory {
 
     const val MAX_ITEM_CHARS = 800
     const val MAX_PENDING_ITEMS = 60
-    const val MAX_AUTO_REPLIES = 60
+    const val MAX_AUTO_REPLIES = 25
     const val MAX_SESSION_ITEMS = 30
-    const val MAX_ACTION_ITEMS = 80
-    const val MAX_PROMPT_CHARS = 7600
-    private const val BUDGET_APPROVED = 2800
-    private const val BUDGET_AUTO_REPLY = 900
-    private const val MAX_PROMPT_AUTO_REPLIES = 10
-    private const val BUDGET_SESSIONS = 2200
-    private const val BUDGET_APPS = 1400
-    private const val BUDGET_ACTIONS = 1200
+    const val MAX_ACTION_ITEMS = 40
+    const val MAX_PROMPT_CHARS = 1150
+    private const val BUDGET_APPROVED = 580
+    private const val BUDGET_AUTO_REPLY = 180
+    private const val MAX_PROMPT_AUTO_REPLIES = 3
+    private const val BUDGET_SESSIONS = 220
+    private const val MAX_PROMPT_SESSIONS = 3
+    private const val BUDGET_APPS = 140
+    private const val BUDGET_ACTIONS = 140
     private const val APP_CACHE_TTL_MS = 60_000L
     private const val SESSION_GAP_MS = 10 * 60_000L
 
     private const val HEADER =
-        "以下是仅保存在本机加密库中的用户记忆（含历次会话日期、偏好规则、APP清单与最近操作轨迹），仅供本次会话背景参考。现在不要操作屏幕，也不要逐条复述这些内容；简短回应“好的”并等待我的指令。之后若用户说“记住……”或纠正/补充个人偏好、常用APP别名、操作习惯，请用“已记住：<精简内容>”确认，系统会自动置顶保存到本机加密库（严禁记录密码、验证码、密钥或银行卡号等敏感信息）；如信息有更新，以日期最新的置顶记忆为准。"
+        "本机加密记忆（背景参考，勿复述）。说“记住…”时回“已记住：<精简内容>”会自动置顶。"
 
     private val REMEMBER_CUE_RE = Regex("""(?:已记住|记住了|已帮你记住|已更新记忆|已更新偏好)\s*[:：]\s*([^。！？\n]{2,200})""")
+    private val COORD_NOISE_RE = Regex("""\(\d+%?,\s*\d+%?(?:→\d+%?,\s*\d+%?)?\)""")
+    private val CANON_STRIP_RE = Regex("""[\s，。！？、；："'“”‘’()（）\[\]【】,.!?;:\-]+""")
+    private val APP_BRACKET_RE = Regex("""\[([^\]]+)]""")
 
     private val IGNORE_SWITCH_PKGS = setOf("com.android.systemui", "android")
     private val TRIVIAL_REPLIES = setOf(
         "好", "好的", "好哒", "收到", "已记住", "记住了", "明白", "明白了",
-        "ok", "okay", "got it", "noted", "understood", "done", "sure",
+        "我在", "在的", "请说", "我在请说", "好的我在", "好的请说", "好的还有吗",
+        "有什么可以帮你", "有什么可以帮您", "需要我继续吗", "继续吗", "好的稍等", "稍等",
+        "ok", "okay", "gotit", "noted", "understood", "done", "sure",
     )
 
     data class MemoryItem(
@@ -129,6 +135,9 @@ internal object SkydiveMemory {
     internal fun normalize(raw: String): String =
         raw.replace(Regex("\\s+"), " ").trim()
 
+    internal fun canonicalKey(raw: String): String =
+        normalize(raw).lowercase().replace(CANON_STRIP_RE, "")
+
     internal fun fmtDateTime(ts: Long): String =
         SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(ts))
 
@@ -143,11 +152,12 @@ internal object SkydiveMemory {
         if (text.isEmpty()) return false
         if (text == SkydiveSession.SAFETY_BANNER) return false
         if (text.contains("【固定偏好") || text.contains("【历次沟通摘要") ||
-            text.contains("【本机已装APP】") || text.contains("【最近操作轨迹")
+            text.contains("【本机已装APP】") || text.contains("【最近操作轨迹") ||
+            text.contains("【核心记忆") || text.contains("【近期会话")
         ) return false
-        val stripped = text.trimEnd('.', '。', '!', '！', '?', '？', ',', '，').lowercase()
-        if (stripped in TRIVIAL_REPLIES) return false
-        if (lastEntry != null && normalize(lastEntry).equals(text, ignoreCase = true)) return false
+        val key = canonicalKey(text)
+        if (key.length < 3 || key in TRIVIAL_REPLIES) return false
+        if (lastEntry != null && canonicalKey(lastEntry) == key) return false
         return true
     }
 
@@ -294,7 +304,11 @@ internal object SkydiveMemory {
         val raw = SkydiveVault.read(context)
         val parsed = raw?.let(::fromJson)
         if (parsed != null) {
-            cachedVault = parsed
+            if (compactAutoRepliesLocked(parsed)) {
+                saveLocked(context, parsed)
+            } else {
+                cachedVault = parsed
+            }
             return parsed
         }
         // Migrate legacy v1.0.3 plaintext storage once, grouping historical jsonl into dated sessions!
@@ -553,6 +567,42 @@ internal object SkydiveMemory {
         }
     }
 
+    /** Removes duplicate/trivial non-pinned auto-replies while preserving every pinned or manual memory item. */
+    private fun compactAutoRepliesLocked(data: VaultData): Boolean {
+        val before = data.items.size
+        val seenCoreKeys = HashSet<String>()
+        for (it in data.items) {
+            if (it.pinned || it.category != CAT_REPLY) seenCoreKeys += canonicalKey(it.text)
+        }
+        val kept = mutableListOf<MemoryItem>()
+        val seenReplyKeys = HashSet<String>()
+        // Walk newest -> oldest so the latest version of any duplicate auto-reply wins.
+        for (it in data.items.asReversed()) {
+            if (it.pinned || it.category != CAT_REPLY) {
+                kept.add(0, it)
+                continue
+            }
+            val key = canonicalKey(it.text)
+            if (key.length < 3 || key in TRIVIAL_REPLIES || key in seenCoreKeys || !seenReplyKeys.add(key)) {
+                continue
+            }
+            kept.add(0, it)
+        }
+        var changed = kept.size != before
+        if (changed) {
+            data.items.clear()
+            data.items.addAll(kept)
+        }
+        val sizeBeforeTrim = data.items.size
+        trimAutoRepliesLocked(data)
+        if (data.items.size != sizeBeforeTrim) changed = true
+        while (data.actions.size > MAX_ACTION_ITEMS) {
+            data.actions.removeAt(0)
+            changed = true
+        }
+        return changed
+    }
+
     private fun trimAutoRepliesLocked(data: VaultData) {
         var autoCount = data.items.count { it.category == CAT_REPLY && !it.pinned }
         if (autoCount <= MAX_AUTO_REPLIES) return
@@ -754,7 +804,7 @@ internal object SkydiveMemory {
         val includeApps = SkydiveState.memoryAppsEnabled(context)
         val includeActions = SkydiveState.memoryActionsEnabled(context)
 
-        // 1. Pinned & core preference items first, then recent auto-saved replies (capped so replies never crowd out preferences)
+        // 1. Pinned & manual core memories FIRST, then at most 3 newest non-duplicate short auto-replies
         val approved = data.items
             .sortedWith(
                 compareByDescending<MemoryItem> { it.pinned }
@@ -762,20 +812,25 @@ internal object SkydiveMemory {
                     .thenByDescending { it.ts },
             )
         val approvedLines = mutableListOf<String>()
+        val seenKeys = HashSet<String>()
         var usedA = 0
         var usedAutoReply = 0
         var autoReplyCount = 0
         for (it in approved) {
+            val cleanText = normalize(it.text)
+            val key = canonicalKey(cleanText)
+            if (key.isEmpty() || key in TRIVIAL_REPLIES || key in seenKeys) continue
             val isAutoReply = !it.pinned && it.category == CAT_REPLY
+            if (isAutoReply && (autoReplyCount >= MAX_PROMPT_AUTO_REPLIES || usedAutoReply >= BUDGET_AUTO_REPLY)) continue
+            val clipped = if (isAutoReply) cleanText.take(60) else cleanText.take(160)
             val line = if (isAutoReply) {
-                "- [AI回复 ${fmtDateTime(it.ts)}] ${it.text}"
+                "- $clipped"
             } else {
-                "- [${categoryLabel(it.category)} ${fmtDateTime(it.ts)}] ${it.text}"
+                "- [${categoryLabel(it.category)}] $clipped"
             }
-            if (isAutoReply && (autoReplyCount >= MAX_PROMPT_AUTO_REPLIES || usedAutoReply + line.length + 1 > BUDGET_AUTO_REPLY)) {
-                continue
-            }
+            if (isAutoReply && usedAutoReply + line.length + 1 > BUDGET_AUTO_REPLY) continue
             if (usedA + line.length + 1 > BUDGET_APPROVED && approvedLines.isNotEmpty()) break
+            seenKeys += key
             approvedLines += line
             usedA += line.length + 1
             if (isAutoReply) {
@@ -784,35 +839,49 @@ internal object SkydiveMemory {
             }
         }
 
-        // 2. Multi-session summaries WITH DATES (newest 10 sessions, oldest→newest for chronological reading!)
-        val recentSessions = data.sessions.takeLast(10)
+        // 2. Concise recent sessions (max 3, skip reply lines already injected above!)
+        val recentSessions = data.sessions.takeLast(MAX_PROMPT_SESSIONS)
         val sessionLines = mutableListOf<String>()
+        val usedApps = LinkedHashSet<String>()
         var usedS = 0
         for (s in recentSessions.asReversed()) {
-            val appsPart = if (s.apps.isNotEmpty()) "APP:${s.apps.joinToString("→")}" else ""
-            val repPart = if (s.replies.isNotEmpty()) "要点:${s.replies.takeLast(3).joinToString("；")}" else ""
-            val line = "- ${fmtDateTime(s.startTs)} (${s.actionCount}步) $appsPart $repPart".trim()
+            s.apps.forEach { if (it.isNotBlank()) usedApps += it }
+            val appsPart = if (s.apps.isNotEmpty()) s.apps.take(4).joinToString("→") else ""
+            val uniqueReply = s.replies.asReversed().firstOrNull { r ->
+                val rk = canonicalKey(r)
+                rk.length >= 3 && rk !in TRIVIAL_REPLIES && rk !in seenKeys
+            }?.let { r ->
+                seenKeys += canonicalKey(r)
+                normalize(r).take(45)
+            }.orEmpty()
+            val detail = listOf(appsPart, uniqueReply).filter { it.isNotEmpty() }.joinToString("｜")
+            if (detail.isEmpty()) continue
+            val line = "- ${fmtDateTime(s.startTs)} $detail"
             if (usedS + line.length + 1 > BUDGET_SESSIONS && sessionLines.isNotEmpty()) break
             sessionLines.add(0, line)
             usedS += line.length + 1
         }
 
-        // 3. Apps
-        val appsList = if (includeApps) launcherApps(context) else emptyList()
-        var appsLine = formatAppsLine(appsList, BUDGET_APPS)
-
-        // 4. Coalesced dated action trace (newest first capped, displayed chronologically)
+        // 3. Action trace stripped of coordinate noise, keeping max 5 unique meaningful lines
         val actionLines = mutableListOf<String>()
+        val seenActs = HashSet<String>()
         if (includeActions) {
             var usedAct = 0
             for (a in data.actions.asReversed()) {
-                val suffix = if (a.count > 1) " x${a.count}" else ""
-                val line = "- ${fmtDateTime(a.ts)} ${a.text}$suffix"
+                if (actionLines.size >= 5) break
+                APP_BRACKET_RE.findAll(a.text).forEach { usedApps += it.groupValues[1] }
+                val stripped = normalize(a.text.replace(COORD_NOISE_RE, ""))
+                if (stripped.isEmpty() || !seenActs.add(stripped)) continue
+                val line = "- ${fmtShortTime(a.ts)} $stripped"
                 if (usedAct + line.length + 1 > BUDGET_ACTIONS && actionLines.isNotEmpty()) break
                 actionLines.add(0, line)
                 usedAct += line.length + 1
             }
         }
+
+        // 4. Recent/common apps only (never dump all 155 unused apps into every prompt!)
+        val appsList = if (includeApps) usedApps.take(16) else emptyList()
+        var appsLine = formatAppsLine(appsList, BUDGET_APPS)
 
         if (approvedLines.isEmpty() && sessionLines.isEmpty() && appsLine.isEmpty() && actionLines.isEmpty()) {
             return null
@@ -821,19 +890,19 @@ internal object SkydiveMemory {
         fun compose(): String = buildString {
             append(HEADER)
             if (approvedLines.isNotEmpty()) {
-                append("\n\n【已存偏好与自动记忆(${approvedLines.size}条)】\n")
+                append("\n\n【核心记忆(${approvedLines.size})】\n")
                 append(approvedLines.joinToString("\n"))
             }
             if (sessionLines.isNotEmpty()) {
-                append("\n\n【历次沟通摘要(含日期，共${sessionLines.size}场)】\n")
+                append("\n\n【近期会话(${sessionLines.size})】\n")
                 append(sessionLines.joinToString("\n"))
             }
             if (appsLine.isNotEmpty()) {
-                append("\n\n【本机已装APP(${appsList.size}个)】\n")
+                append("\n\n【常用APP】")
                 append(appsLine)
             }
             if (actionLines.isNotEmpty()) {
-                append("\n\n【最近操作轨迹(已合并重复)】\n")
+                append("\n\n【最近操作】\n")
                 append(actionLines.joinToString("\n"))
             }
         }
@@ -848,13 +917,13 @@ internal object SkydiveMemory {
             prompt = compose()
         }
         var appsCap = BUDGET_APPS
-        while (prompt.length > MAX_PROMPT_CHARS && appsLine.isNotEmpty() && appsCap > 200) {
-            appsCap -= 200
+        while (prompt.length > MAX_PROMPT_CHARS && appsLine.isNotEmpty() && appsCap > 40) {
+            appsCap -= 40
             appsLine = formatAppsLine(appsList, appsCap)
             prompt = compose()
         }
         prompt = prompt.take(MAX_PROMPT_CHARS)
-        val stats = "已存${approvedLines.size}条 · 历史会话${sessionLines.size}场 · 轨迹${actionLines.size}条 · APP${appsList.size}个"
+        val stats = "精简${prompt.length}字 · 记忆${approvedLines.size}条 · 会话${sessionLines.size}场 · 操作${actionLines.size}条 · 常用APP${appsList.size}个"
         return prompt to stats
     }
 
