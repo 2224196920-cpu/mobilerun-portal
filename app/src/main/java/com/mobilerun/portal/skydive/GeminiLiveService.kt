@@ -190,7 +190,6 @@ class GeminiLiveService : Service() {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private var overlay: SkydiveOverlay? = null
@@ -362,6 +361,10 @@ class GeminiLiveService : Service() {
                     playAudioChunk(ev.base64Pcm24k)
                 }
                 is GeminiProtocol.ServerEvent.Transcript -> appendTranscript(ev.text)
+                is GeminiProtocol.ServerEvent.UserHeard -> {
+                    Log.i(TAG, "RX userHeard=${ev.text}")
+                    main.post { overlay?.banner("听到：${ev.text}") }
+                }
                 is GeminiProtocol.ServerEvent.Interrupted -> {
                     flushPlayback()
                     transcriptBuf.setLength(0)
@@ -372,7 +375,11 @@ class GeminiLiveService : Service() {
                     handleToolCalls(ev.calls)
                 }
                 is GeminiProtocol.ServerEvent.Error -> finish("Gemini 报错：${ev.message.take(160)}", userStop = false)
-                is GeminiProtocol.ServerEvent.Ignore -> Log.d(TAG, "RX ignored: ${raw.take(160)}")
+                is GeminiProtocol.ServerEvent.Ignore -> {
+                    if (raw.length > 4 && !raw.contains("\"serverContent\": {}")) {
+                        Log.d(TAG, "RX meta: ${raw.take(120)}")
+                    }
+                }
             }
         }
     }
@@ -399,6 +406,7 @@ class GeminiLiveService : Service() {
 
     private fun appendTranscript(chunk: String) {
         transcriptBuf.append(chunk)
+        Log.i(TAG, "RX transcript+=${chunk.take(60)}")
         val now = System.currentTimeMillis()
         if (now - lastBannerAtMs >= 450L) {
             lastBannerAtMs = now
@@ -508,7 +516,7 @@ class GeminiLiveService : Service() {
         val minBuf = AudioRecord.getMinBufferSize(IN_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = runCatching {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.MIC,
                 IN_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,

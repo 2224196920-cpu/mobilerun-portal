@@ -19,6 +19,7 @@ internal object GeminiProtocol {
         object SetupComplete : ServerEvent()
         data class AudioChunk(val base64Pcm24k: String) : ServerEvent()
         data class Transcript(val text: String) : ServerEvent()
+        data class UserHeard(val text: String) : ServerEvent()
         object TurnComplete : ServerEvent()
         object Interrupted : ServerEvent()
         data class ToolCalls(val calls: List<ToolCallItem>) : ServerEvent()
@@ -252,6 +253,9 @@ internal object GeminiProtocol {
             if (sc.optBoolean("interrupted", false)) {
                 out += ServerEvent.Interrupted
             }
+            sc.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let {
+                out += ServerEvent.UserHeard(it)
+            }
             sc.optJSONObject("outputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let {
                 out += ServerEvent.Transcript(it)
             }
@@ -274,7 +278,7 @@ internal object GeminiProtocol {
                     }
                 }
             }
-            if (sc.optBoolean("turnComplete", false)) {
+            if (sc.optBoolean("turnComplete", false) || sc.optBoolean("generationComplete", false)) {
                 out += ServerEvent.TurnComplete
             }
         }
