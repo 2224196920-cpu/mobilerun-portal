@@ -175,12 +175,10 @@ internal object GeminiProtocol {
         JSONObject().put(
             "realtimeInput",
             JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "audio/pcm;rate=16000")
-                        .put("data", base64Pcm16k),
-                ),
+                "audio",
+                JSONObject()
+                    .put("mimeType", "audio/pcm;rate=16000")
+                    .put("data", base64Pcm16k),
             ),
         ).toString()
 
@@ -188,13 +186,26 @@ internal object GeminiProtocol {
         JSONObject().put(
             "realtimeInput",
             JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "image/jpeg")
-                        .put("data", base64Jpeg),
-                ),
+                "video",
+                JSONObject()
+                    .put("mimeType", "image/jpeg")
+                    .put("data", base64Jpeg),
             ),
+        ).toString()
+
+    fun buildGreetingJson(): String =
+        JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", "请用一句简短中文回应：我在，请说。"))),
+                    ),
+                )
+                .put("turnComplete", true),
         ).toString()
 
     fun buildToolResponseJson(results: List<Triple<String, String, String>>): String {

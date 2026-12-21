@@ -50,7 +50,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -201,9 +203,17 @@ class GeminiLiveService : Service() {
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var audioTrack: AudioTrack? = null
+    private val audioQueue = ArrayBlockingQueue<ByteArray>(240)
+    private var playThread: Thread? = null
     private var audioThread: Thread? = null
     private var frameThread: HandlerThread? = null
     private var frameHandler: Handler? = null
+    private var prevAudioMode = AudioManager.MODE_NORMAL
+    @Volatile private var micChunksSent = 0
+    @Volatile private var serverAudioCount = 0
+    @Volatile private var framesSentCount = 0
+    @Volatile private var lastDiagMs = 0L
+    @Volatile private var micPeak = 0
 
     @Volatile private var started = false
     @Volatile private var finished = false
@@ -335,7 +345,8 @@ class GeminiLiveService : Service() {
 
     private fun onServerText(raw: String) {
         if (finished) return
-        for (ev in GeminiProtocol.parseServerMessage(raw)) {
+        val events = GeminiProtocol.parseServerMessage(raw)
+        for (ev in events) {
             when (ev) {
                 is GeminiProtocol.ServerEvent.SetupComplete -> {
                     if (!setupReady) {
@@ -343,16 +354,25 @@ class GeminiLiveService : Service() {
                         onSessionLive()
                     }
                 }
-                is GeminiProtocol.ServerEvent.AudioChunk -> playAudioChunk(ev.base64Pcm24k)
+                is GeminiProtocol.ServerEvent.AudioChunk -> {
+                    serverAudioCount++
+                    if (serverAudioCount == 1 || serverAudioCount % 25 == 0) {
+                        Log.i(TAG, "RX audio chunk #$serverAudioCount (b64 len=${ev.base64Pcm24k.length})")
+                    }
+                    playAudioChunk(ev.base64Pcm24k)
+                }
                 is GeminiProtocol.ServerEvent.Transcript -> appendTranscript(ev.text)
                 is GeminiProtocol.ServerEvent.Interrupted -> {
                     flushPlayback()
                     transcriptBuf.setLength(0)
                 }
                 is GeminiProtocol.ServerEvent.TurnComplete -> flushTranscriptToMemory()
-                is GeminiProtocol.ServerEvent.ToolCalls -> handleToolCalls(ev.calls)
+                is GeminiProtocol.ServerEvent.ToolCalls -> {
+                    Log.i(TAG, "RX toolCalls=${ev.calls.joinToString { it.name }}")
+                    handleToolCalls(ev.calls)
+                }
                 is GeminiProtocol.ServerEvent.Error -> finish("Gemini 报错：${ev.message.take(160)}", userStop = false)
-                is GeminiProtocol.ServerEvent.Ignore -> Unit
+                is GeminiProtocol.ServerEvent.Ignore -> Log.d(TAG, "RX ignored: ${raw.take(160)}")
             }
         }
     }
@@ -368,6 +388,13 @@ class GeminiLiveService : Service() {
         goForeground("Gemini 聆听中")
         main.post { overlay?.setStatus("聆听中") }
         worker.post(watchAppSwitch)
+        // Immediate greeting so user hears audio & sees Dynamic Island confirm end-to-end connection!
+        worker.postDelayed({
+            if (!finished && setupReady) {
+                val ok = ws?.send(GeminiProtocol.buildGreetingJson()) == true
+                Log.i(TAG, "Sent initial greeting ok=$ok")
+            }
+        }, 350L)
     }
 
     private fun appendTranscript(chunk: String) {
@@ -412,12 +439,18 @@ class GeminiLiveService : Service() {
     // --- Audio (16kHz PCM16 in / 24kHz PCM16 out) ---
 
     private fun useSpeaker() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val audio = getSystemService(AudioManager::class.java) ?: return
+        runCatching {
+            prevAudioMode = audio.mode
+            audio.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (audio.isMicrophoneMute) audio.isMicrophoneMute = false
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val devices = audio.availableCommunicationDevices
         if (audio.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE || devices.any { it.type in HEADSETS }) return
         val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ?: return
         onSpeaker = audio.setCommunicationDevice(speaker)
+        Log.i(TAG, "Speaker route=$onSpeaker mode=${audio.mode} callVol=${audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}")
     }
 
     private fun setupAudioTrack() {
@@ -436,21 +469,31 @@ class GeminiLiveService : Service() {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build(),
             )
-            .setBufferSizeInBytes(max(minBuf * 2, OUT_RATE * 2))
+            .setBufferSizeInBytes(max(minBuf * 3, OUT_RATE * 2))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         track.play()
         audioTrack = track
+        playThread = Thread({
+            while (!finished) {
+                val pcm = runCatching { audioQueue.poll(200, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                val t = audioTrack ?: break
+                runCatching { t.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING) }
+            }
+        }, "GeminiPlay").apply { isDaemon = true; start() }
     }
 
     private fun playAudioChunk(base64: String) {
-        val t = audioTrack ?: return
         val bytes = runCatching { Base64.decode(base64, Base64.DEFAULT) }.getOrNull() ?: return
         if (bytes.isEmpty()) return
-        runCatching { t.write(bytes, 0, bytes.size, AudioTrack.WRITE_NON_BLOCKING) }
+        if (!audioQueue.offer(bytes)) {
+            audioQueue.poll()
+            audioQueue.offer(bytes)
+        }
     }
 
     private fun flushPlayback() {
+        audioQueue.clear()
         audioTrack?.let { t ->
             runCatching {
                 t.pause()
@@ -471,8 +514,12 @@ class GeminiLiveService : Service() {
                 AudioFormat.ENCODING_PCM_16BIT,
                 max(minBuf * 2, IN_RATE),
             )
-        }.getOrNull() ?: return
+        }.getOrNull() ?: run {
+            Log.e(TAG, "AudioRecord create returned null")
+            return
+        }
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            Log.e(TAG, "AudioRecord failed init state=${rec.state}")
             rec.release()
             return
         }
@@ -483,18 +530,36 @@ class GeminiLiveService : Service() {
         }
         audioRecord = rec
         rec.startRecording()
+        Log.i(TAG, "AudioRecord started state=${rec.recordingState} aec=${echoCanceler != null} minBuf=$minBuf")
 
         audioThread = Thread({
             val buf = ByteArray(3200) // 100ms at 16kHz PCM16
             while (!finished && setupReady) {
                 val n = runCatching { rec.read(buf, 0, buf.size) }.getOrDefault(-1)
                 if (n > 0) {
+                    var i = 0
+                    var peak = 0
+                    while (i + 1 < n) {
+                        val s = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
+                        val a = abs(s)
+                        if (a > peak) peak = a
+                        i += 2
+                    }
+                    if (peak > micPeak) micPeak = peak
                     val socket = ws
                     if (socket != null && socket.queueSize() < 512_000L) {
                         val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
                         socket.send(GeminiProtocol.buildAudioChunkJson(b64))
+                        micChunksSent++
+                    }
+                    val now = System.currentTimeMillis()
+                    if (now - lastDiagMs >= 3000L) {
+                        lastDiagMs = now
+                        Log.i(TAG, "DIAG txAudio=$micChunksSent txFrames=$framesSentCount micPeak=$micPeak rxAudio=$serverAudioCount")
+                        micPeak = 0
                     }
                 } else if (n < 0) {
+                    Log.w(TAG, "AudioRecord read=$n")
                     break
                 }
             }
@@ -576,6 +641,7 @@ class GeminiLiveService : Service() {
             if (socket != null && socket.queueSize() < 512_000L) {
                 val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
                 socket.send(GeminiProtocol.buildImageFrameJson(b64))
+                framesSentCount++
             }
         } catch (t: Throwable) {
             Log.w(TAG, "frame encode err: ${t.message}")
@@ -734,12 +800,17 @@ class GeminiLiveService : Service() {
         audioRecord = null
         runCatching { echoCanceler?.release() }
         echoCanceler = null
-        if (onSpeaker && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { getSystemService(AudioManager::class.java)?.clearCommunicationDevice() }
+        audioQueue.clear()
+        getSystemService(AudioManager::class.java)?.let { audio ->
+            if (onSpeaker && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { audio.clearCommunicationDevice() }
+            }
+            runCatching { audio.mode = prevAudioMode }
         }
         onSpeaker = false
         runCatching { audioTrack?.stop(); audioTrack?.release() }
         audioTrack = null
+        playThread = null
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
