@@ -44,8 +44,13 @@ internal object GeminiConfig {
 
     val VOICES = listOf("Aoede", "Kore", "Zephyr", "Puck", "Charon", "Fenrir", "Orus")
 
-    val THINKING_LEVELS = listOf("MINIMAL", "LOW")
-    val THINKING_LABELS = listOf("极速 MINIMAL（推荐）", "均衡 LOW（4/3.8 支持）")
+    val THINKING_LEVELS = listOf("MINIMAL", "LOW", "MEDIUM", "HIGH")
+    val THINKING_LABELS = listOf(
+        "极速 MINIMAL（推荐，~0.6秒）",
+        "轻度思考 LOW（复杂操作，~3秒）",
+        "中度思考 MEDIUM（偏慢，~4-8秒）",
+        "深度思考 HIGH（极慢 11-19秒，慎用）",
+    )
 
     val FRAME_INTERVALS_MS = listOf(1000L, 500L, 1800L)
     val FRAME_LABELS = listOf("1.0 fps（推荐省额度）", "2.0 fps（更快，耗TPM）", "0.5 fps（最省额度）")
@@ -156,6 +161,12 @@ internal object GeminiConfig {
         prefs(context).getBoolean("speak_only_when_asked", true)
     fun setSpeakOnlyWhenAsked(context: Context, value: Boolean) =
         prefs(context).edit().putBoolean("speak_only_when_asked", value).apply()
+
+    /** Default true: inject built-in Chinese Android & Samsung One UI operation skills. */
+    fun appSkillsEnabled(context: Context): Boolean =
+        prefs(context).getBoolean("app_skills_enabled", true)
+    fun setAppSkillsEnabled(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean("app_skills_enabled", value).apply()
 
     /** Default false: start silently ready without unsolicited greeting. */
     fun sendGreeting(context: Context): Boolean =

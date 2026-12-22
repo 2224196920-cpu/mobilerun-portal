@@ -135,6 +135,7 @@ class GeminiLiveService : Service() {
             val voice = GeminiConfig.voice(app)
             val thinking = GeminiConfig.thinking(app)
             val quiet = GeminiConfig.quietMode(app)
+            val skills = GeminiConfig.appSkillsEnabled(app)
             val client = OkHttpClient.Builder()
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.SECONDS)
@@ -153,6 +154,7 @@ class GeminiLiveService : Service() {
                         screenH = 2400,
                         includeTools = true,
                         quietMode = quiet,
+                        appSkillsEnabled = skills,
                     )
                     webSocket.send(setup)
                 }
@@ -251,6 +253,7 @@ class GeminiLiveService : Service() {
     @Volatile private var echoGateSkips = 0
     @Volatile private var useHeadset = false
     @Volatile private var quietMode = true
+    @Volatile private var appSkillsOn = true
     @Volatile private var activeWindowUntilMs = 0L
     @Volatile private var lastVoiceWakeMs = 0L
 
@@ -387,12 +390,19 @@ class GeminiLiveService : Service() {
         val voice = GeminiConfig.voice(this)
         val thinking = GeminiConfig.thinking(this)
         val quiet = GeminiConfig.quietMode(this)
+        val skills = GeminiConfig.appSkillsEnabled(this)
         quietMode = quiet
+        appSkillsOn = skills
+        val initialPkg = runCatching {
+            service.windows.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.root?.packageName?.toString()
+                ?: service.rootInActiveWindow?.packageName?.toString()
+        }.getOrNull()?.takeIf { it != packageName }
+        foregroundPkg = initialPkg
         // Quiet mode excludes old unpinned auto-replies so verbose history doesn't infect prompts.
         val mem = SkydiveMemory.buildOpeningWithStats(this, includeAutoReplies = !quiet)
         if (mem != null) {
             SkydiveMemory.markInjected(this, mem.first.length, mem.second)
-            Log.i(TAG, "Memory injected chars=${mem.first.length} quiet=$quiet stats=${mem.second}")
+            Log.i(TAG, "Memory injected chars=${mem.first.length} quiet=$quiet skills=$skills thinking=$thinking stats=${mem.second}")
         }
         val setupJson = GeminiProtocol.buildSetupJson(
             model = model,
@@ -403,6 +413,8 @@ class GeminiLiveService : Service() {
             screenH = screenH,
             includeTools = true,
             quietMode = quiet,
+            appSkillsEnabled = skills,
+            foregroundPkg = initialPkg,
         )
 
         val req = Request.Builder().url(GeminiProtocol.wsUrl(apiKey)).build()
@@ -492,8 +504,8 @@ class GeminiLiveService : Service() {
                 is GeminiProtocol.ServerEvent.TurnComplete -> {
                     if (speakOnlyAsked && turnVoice == Voice.UNDECIDED && (turnOut.isNotEmpty() || pendingAudio.isNotEmpty())) decideVoice(force = true)
                     flushTranscriptToMemory()
-                    // A question is answered once audio was actually spoken; tool-only turns keep it pending.
-                    if (turnPlayedAudio) questionPending = false
+                    // Keep questionPending across tool-only turns and LOW/MEDIUM/HIGH IN_PROGRESS fillers.
+                    if (turnPlayedAudio && ev.interactionStatus != "IN_PROGRESS") questionPending = false
                     resetTurn()
                 }
                 is GeminiProtocol.ServerEvent.ToolCalls -> {
@@ -1121,7 +1133,15 @@ class GeminiLiveService : Service() {
             id++
         }
         elements = map
-        return GeminiProtocol.formatElements(list)
+        val activePkg = roots.firstOrNull { it.packageName?.toString() != packageName }?.packageName?.toString() ?: foregroundPkg
+        val appName = SkydiveMemory.appLabel(this, activePkg)
+        val skillHint = if (appSkillsOn) AndroidAppSkills.hintForPackage(activePkg) else ""
+        val header = buildString {
+            append("当前应用：").append(appName)
+            if (skillHint.isNotEmpty()) append("\n本软件技能：").append(skillHint)
+            append("\n")
+        }
+        return header + GeminiProtocol.formatElements(list)
     }
 
     private fun gestureAt(service: AccessibilityService, x: Float, y: Float, holdMs: Long): Boolean {
@@ -1274,6 +1294,7 @@ class GeminiLiveService : Service() {
     private fun execOpenApp(c: GeminiProtocol.ToolCallItem): String {
         val raw = c.args.optString("name").trim().trim('"', '\'', '“', '”', '「', '」')
         if (raw.isEmpty()) return "empty app name"
+        val candidates = AndroidAppSkills.resolveAliases(raw)
         val pm = packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1282,20 +1303,28 @@ class GeminiLiveService : Service() {
             @Suppress("DEPRECATION")
             pm.queryIntentActivities(intent, 0)
         }
-        val match = resolved.firstOrNull {
-            it.loadLabel(pm).toString().equals(raw, ignoreCase = true)
-        } ?: resolved.filter {
-            it.loadLabel(pm).toString().contains(raw, ignoreCase = true)
-        }.minByOrNull { it.loadLabel(pm).toString().length } ?: resolved.firstOrNull {
-            it.activityInfo.packageName.equals(raw, ignoreCase = true)
-        } ?: return "app not found: $raw"
+        val pairs = resolved.mapNotNull { ri ->
+            val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+            if (pkg == packageName) return@mapNotNull null
+            val lbl = runCatching { ri.loadLabel(pm).toString().trim() }.getOrDefault("")
+            if (lbl.isEmpty()) null else Triple(ri, pkg, lbl)
+        }
+        var picked: Triple<android.content.pm.ResolveInfo, String, String>? = null
+        for (cand in candidates) {
+            picked = pairs.firstOrNull { it.third.equals(cand, ignoreCase = true) }
+                ?: pairs.filter { it.third.contains(cand, ignoreCase = true) }.minByOrNull { it.third.length }
+                ?: pairs.firstOrNull { it.second.equals(cand, ignoreCase = true) }
+            if (picked != null) break
+        }
+        if (picked == null) {
+            val sample = pairs.map { it.third }.distinct().take(12).joinToString("、")
+            return "app not found: $raw（本机部分已装软件：$sample）"
+        }
 
-        val pkg = match.activityInfo.packageName
-        if (pkg == packageName) return "refused"
+        val (_, pkg, label) = picked
         val launch = pm.getLaunchIntentForPackage(pkg)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) ?: return "no launch intent"
         val started = runCatching { startActivity(launch) }
         if (started.isFailure) return "launch failed: ${started.exceptionOrNull()?.message}"
-        val label = match.loadLabel(pm).toString()
         runCatching { SkydiveMemory.recordAction(this, "打开APP[$label]") }
         return "opened $label"
     }

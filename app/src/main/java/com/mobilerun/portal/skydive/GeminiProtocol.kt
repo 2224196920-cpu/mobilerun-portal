@@ -20,7 +20,7 @@ internal object GeminiProtocol {
         data class AudioChunk(val base64Pcm24k: String) : ServerEvent()
         data class Transcript(val text: String) : ServerEvent()
         data class UserHeard(val text: String) : ServerEvent()
-        object TurnComplete : ServerEvent()
+        data class TurnComplete(val interactionStatus: String = "") : ServerEvent()
         object Interrupted : ServerEvent()
         data class ToolCalls(val calls: List<ToolCallItem>) : ServerEvent()
         data class Error(val message: String) : ServerEvent()
@@ -45,6 +45,8 @@ internal object GeminiProtocol {
         screenH: Int,
         memoryPrompt: String?,
         quietMode: Boolean = true,
+        appSkillsEnabled: Boolean = true,
+        foregroundPkg: String? = null,
     ): String = buildString {
         append("你正在通过语音和画面操控一台 Android 手机（${screenW}x${screenH}）。")
         if (quietMode) {
@@ -68,18 +70,28 @@ internal object GeminiProtocol {
                 "用户说“记住……”时回复“已记住：<精简内容>”，本机记忆库会自动置顶保存。" +
                 "严禁读取、输入、复述或记录密码、验证码、银行卡号、身份证号等敏感信息。",
         )
+        if (appSkillsEnabled) {
+            append("\n\n")
+            append(AndroidAppSkills.CORE_SKILLS)
+            val fgHint = AndroidAppSkills.hintForPackage(foregroundPkg)
+            if (fgHint.isNotEmpty()) {
+                append("\n当前前台重点：")
+                append(fgHint)
+            }
+        }
         if (!memoryPrompt.isNullOrBlank()) {
             append("\n\n")
             append(memoryPrompt)
         }
     }
 
-    fun buildToolsArray(): JSONArray {
+    fun buildToolsArray(nonBlocking: Boolean = false): JSONArray {
         fun numProp(desc: String) = JSONObject().put("type", "NUMBER").put("description", desc)
         fun strProp(desc: String) = JSONObject().put("type", "STRING").put("description", desc)
         fun decl(name: String, desc: String, props: JSONObject, required: List<String>) = JSONObject()
             .put("name", name)
             .put("description", desc)
+            .apply { if (nonBlocking) put("behavior", "NON_BLOCKING") }
             .put(
                 "parameters",
                 JSONObject()
@@ -121,7 +133,7 @@ internal object GeminiProtocol {
         fns.put(
             decl(
                 "swipe",
-                "滑动或滚动屏幕（0-1000 归一化坐标）。向上看更多内容时 y1 大 y2 小。",
+                "滑动或滚动屏幕（0-1000 归一化坐标）。往下翻看下面内容：手指向上滑(y1=780,y2=260)；回到页面最顶部（如看朋友圈“X条新消息”）：手指向下滑(y1=280,y2=800)。",
                 JSONObject()
                     .put("x1", numProp("起点横坐标 0-1000"))
                     .put("y1", numProp("起点纵坐标 0-1000"))
@@ -165,6 +177,9 @@ internal object GeminiProtocol {
         return JSONArray().put(JSONObject().put("functionDeclarations", fns))
     }
 
+    fun supportsThinkingLevel(model: String): Boolean =
+        model.contains("gemini-4-live") || model.contains("gemini-3.8-live") || model.contains("gemini-live-1")
+
     fun buildSetupJson(
         model: String,
         voiceName: String,
@@ -174,6 +189,8 @@ internal object GeminiProtocol {
         screenH: Int,
         includeTools: Boolean = true,
         quietMode: Boolean = true,
+        appSkillsEnabled: Boolean = true,
+        foregroundPkg: String? = null,
     ): String {
         val genCfg = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
@@ -187,9 +204,9 @@ internal object GeminiProtocol {
                     ),
                 ),
             )
-        // Fix v1.0.14: thinkingConfig belongs INSIDE generationConfig (not top-level setup).
-        if (thinking == "LOW" && (model.contains("gemini-4-live") || model.contains("gemini-3.8-live"))) {
-            genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+        val useThinking = thinking in setOf("LOW", "MEDIUM", "HIGH") && supportsThinkingLevel(model)
+        if (useThinking) {
+            genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", thinking))
         }
 
         val setup = JSONObject()
@@ -202,13 +219,17 @@ internal object GeminiProtocol {
                 JSONObject().put(
                     "parts",
                     JSONArray().put(
-                        JSONObject().put("text", buildSystemPrompt(screenW, screenH, memoryPrompt, quietMode)),
+                        JSONObject().put(
+                            "text",
+                            buildSystemPrompt(screenW, screenH, memoryPrompt, quietMode, appSkillsEnabled, foregroundPkg),
+                        ),
                     ),
                 ),
             )
 
         if (includeTools) {
-            setup.put("tools", buildToolsArray())
+            // Gemini Live API requires NON_BLOCKING function declarations whenever LOW/MEDIUM/HIGH thinking is active.
+            setup.put("tools", buildToolsArray(nonBlocking = useThinking))
         }
         return JSONObject().put("setup", setup).toString()
     }
@@ -319,9 +340,9 @@ internal object GeminiProtocol {
                     }
                 }
             }
-            // Fix v1.0.14: flush only on turnComplete (generationComplete can fire early before turn ends).
+            // Fix v1.0.14+: flush only on turnComplete and carry interactionStatus for LOW/MEDIUM/HIGH thinking.
             if (sc.optBoolean("turnComplete", false)) {
-                out += ServerEvent.TurnComplete
+                out += ServerEvent.TurnComplete(sc.optString("interactionStatus", ""))
             }
         }
 

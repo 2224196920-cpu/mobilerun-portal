@@ -263,6 +263,13 @@ class SkydiveCard(private val activity: Activity) {
             }
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(2) })
         root.addView(SwitchCompat(activity).apply {
+            text = "安卓国产 App 操作技能包（微信/淘宝/抖音等，推荐）"
+            isChecked = GeminiConfig.appSkillsEnabled(app)
+            setOnCheckedChangeListener { _, checked ->
+                GeminiConfig.setAppSkillsEnabled(app, checked)
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(2) })
+        root.addView(SwitchCompat(activity).apply {
             text = "启动时主动打招呼（默认关闭，静默就绪）"
             isChecked = GeminiConfig.sendGreeting(app)
             setOnCheckedChangeListener { _, checked ->
