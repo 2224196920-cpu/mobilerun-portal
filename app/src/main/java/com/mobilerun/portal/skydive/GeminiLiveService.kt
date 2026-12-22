@@ -1149,13 +1149,14 @@ class GeminiLiveService : Service() {
             var depth = 0
             val action = if (longPress) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
             while (target != null && depth < 4) {
-                val can = if (longPress) target.isLongClickable else target.isClickable
+                val cur = target
+                val can = if (longPress) cur.isLongClickable else cur.isClickable
                 if (can) {
-                    ok = runCatching { target.performAction(action) }.getOrDefault(false)
+                    ok = runCatching { cur.performAction(action) }.getOrDefault(false)
                     how = "node"
                     break
                 }
-                target = target.parent
+                target = cur.parent
                 depth++
             }
         }
