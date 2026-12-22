@@ -40,14 +40,29 @@ internal object GeminiProtocol {
         return ((clamped / 1000.0) * (size - 1)).toFloat()
     }
 
-    fun buildSystemPrompt(screenW: Int, screenH: Int, memoryPrompt: String?): String = buildString {
+    fun buildSystemPrompt(
+        screenW: Int,
+        screenH: Int,
+        memoryPrompt: String?,
+        quietMode: Boolean = true,
+    ): String = buildString {
+        append("你正在通过语音和画面操控一台 Android 手机（${screenW}x${screenH}）。")
+        if (quietMode) {
+            append(
+                "\n严格遵守静默干活模式（最高优先级）：" +
+                    "\n1. 问了才答：用户没有直接提问或下达指令时，严禁主动开口；严禁评论屏幕画面变化、聊天消息、通知或灵动岛文字；严禁打招呼或问“还有什么需要吗/需要我继续吗”。" +
+                    "\n2. 干活闭嘴：执行 open_app、tap、swipe、type_text、press_key 等工具期间，禁止播报步骤（禁止说“好的我这就去/正在点击/现在打开”），直接连续调工具做完；完成后只用 2 到 6 个字收尾（如“好了”“已打开微信”）。" +
+                    "\n3. 极简回答：用户提问时直接给结论，默认 1 句以内（尽量不超过 20 字）；只有用户明确说“详细说”才展开。" +
+                    "\n4. 只有遇到付款、转账、删除数据、输入密码或实在卡住无法继续时，才用极短一句开口确认或告知。",
+            )
+        } else {
+            append("请用简短、自然、口语化的中文回复，不要长篇大论，不要重复播报操作步骤。")
+        }
         append(
-            "你正在通过实时语音和屏幕画面协助用户操作 Android 手机（物理分辨率 ${screenW}x${screenH}）。" +
-                "请用简短、自然、口语化的中文回复，不要长篇大论。" +
-                "调用工具点击或滑动时，所有坐标 x/y/x1/y1/x2/y2 必须使用 0 到 1000 的归一化坐标（左上角 0,0，右下角 1000,1000），系统会自动换算成真实像素。" +
-                "打开常用 APP 优先直接调用 open_app(name)，比回桌面翻找快很多。" +
-                "用户说“记住……”或补充偏好/习惯时，请用“已记住：<精简内容>”确认，本机加密记忆库会自动置顶保存。" +
-                "严禁读取、输入、复述或记录密码、验证码、银行卡号、身份证号等敏感信息；遇到付款/转账/删除数据操作请先口头确认。",
+            "\n操作规则：坐标 x/y/x1/y1/x2/y2 必须使用 0 到 1000 的归一化坐标（左上 0,0，右下 1000,1000）。" +
+                "打开常用 APP 优先直接调用 open_app(name)。" +
+                "用户说“记住……”时回复“已记住：<精简内容>”，本机记忆库会自动置顶保存。" +
+                "严禁读取、输入、复述或记录密码、验证码、银行卡号、身份证号等敏感信息。",
         )
         if (!memoryPrompt.isNullOrBlank()) {
             append("\n\n")
@@ -120,7 +135,7 @@ internal object GeminiProtocol {
         fns.put(
             decl(
                 "show_note",
-                "在灵动岛上简短显示一条提示文字",
+                "在灵动岛上简短显示一条提示文字（仅必要结果）",
                 JSONObject().put("text", strProp("简短提示")),
                 listOf("text"),
             ),
@@ -136,6 +151,7 @@ internal object GeminiProtocol {
         screenW: Int,
         screenH: Int,
         includeTools: Boolean = true,
+        quietMode: Boolean = true,
     ): String {
         val genCfg = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
@@ -149,6 +165,10 @@ internal object GeminiProtocol {
                     ),
                 ),
             )
+        // Fix v1.0.14: thinkingConfig belongs INSIDE generationConfig (not top-level setup).
+        if (thinking == "LOW" && (model.contains("gemini-4-live") || model.contains("gemini-3.8-live"))) {
+            genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+        }
 
         val setup = JSONObject()
             .put("model", model)
@@ -158,14 +178,12 @@ internal object GeminiProtocol {
                 "systemInstruction",
                 JSONObject().put(
                     "parts",
-                    JSONArray().put(JSONObject().put("text", buildSystemPrompt(screenW, screenH, memoryPrompt))),
+                    JSONArray().put(
+                        JSONObject().put("text", buildSystemPrompt(screenW, screenH, memoryPrompt, quietMode)),
+                    ),
                 ),
             )
 
-        // Only attach thinkingConfig when user explicitly chose LOW on models supporting it.
-        if (thinking == "LOW" && (model.contains("gemini-4-live") || model.contains("gemini-3.8-live"))) {
-            setup.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
-        }
         if (includeTools) {
             setup.put("tools", buildToolsArray())
         }
@@ -203,7 +221,7 @@ internal object GeminiProtocol {
                     JSONArray().put(
                         JSONObject()
                             .put("role", "user")
-                            .put("parts", JSONArray().put(JSONObject().put("text", "请用一句简短中文回应：我在，请说。"))),
+                            .put("parts", JSONArray().put(JSONObject().put("text", "只回两个字：我在。"))),
                     ),
                 )
                 .put("turnComplete", true),
@@ -278,7 +296,8 @@ internal object GeminiProtocol {
                     }
                 }
             }
-            if (sc.optBoolean("turnComplete", false) || sc.optBoolean("generationComplete", false)) {
+            // Fix v1.0.14: flush only on turnComplete (generationComplete can fire early before turn ends).
+            if (sc.optBoolean("turnComplete", false)) {
                 out += ServerEvent.TurnComplete
             }
         }

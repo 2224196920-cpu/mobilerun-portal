@@ -144,6 +144,18 @@ internal object GeminiConfig {
         prefs(context).getLong("frame_interval_ms", 1000L).coerceIn(300L, 5000L)
     fun setFrameIntervalMs(context: Context, value: Long) =
         prefs(context).edit().putLong("frame_interval_ms", value).apply()
+
+    /** Default true: GPT-style quiet worker (answer only when asked, silent while operating). */
+    fun quietMode(context: Context): Boolean =
+        prefs(context).getBoolean("quiet_mode", true)
+    fun setQuietMode(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean("quiet_mode", value).apply()
+
+    /** Default false: start silently ready without unsolicited greeting. */
+    fun sendGreeting(context: Context): Boolean =
+        prefs(context).getBoolean("send_greeting", false)
+    fun setSendGreeting(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean("send_greeting", value).apply()
 }
 
 internal object GeminiState {

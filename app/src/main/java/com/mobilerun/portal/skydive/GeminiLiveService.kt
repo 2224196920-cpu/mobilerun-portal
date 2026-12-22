@@ -51,15 +51,23 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Real-time Gemini Live voice + screen-control service.
- * Reuses SkydiveOverlay (pure OLED Dynamic Island), SkydiveMemory (encrypted local vault),
- * Typist (with password refusal), and DeviceHands.BLOCKED safety boundaries.
+ * Real-time Gemini Live voice + screen-control service (v1.0.14).
+ * Fixes:
+ * - Quiet-worker mode (GPT-style): silent on start, ignores idle status-bar/Dynamic-Island flips,
+ *   suppresses verbose auto-reply few-shot pollution, never narrates steps.
+ * - Echo gate runaway fix: tracks queued PCM duration strictly after enqueue, clamps on queue drop,
+ *   caps max lead, and syncs down on drain + tighter 400ms AudioTrack buffer.
+ * - Frame capture skips top 6.5% (status bar + Dynamic Island) with perceptual grid diff, wakes
+ *   immediately on speech start, app switch, or tool execution, and handles rotation cleanly.
+ * - Thread safety: volatile screen dims, guarded audio mode restore, safe AudioRecord teardown,
+ *   synchronous session save on onDestroy, auto-hiding pointer, stricter canControl on null root.
  */
 @RequiresApi(Build.VERSION_CODES.R)
 class GeminiLiveService : Service() {
@@ -74,8 +82,23 @@ class GeminiLiveService : Service() {
         private const val IN_RATE = 16_000
         private const val OUT_RATE = 24_000
         private const val MAX_FRAME_EDGE = 768
-        private const val JPEG_QUALITY = 62
-        private const val HEARTBEAT_FRAME_MS = 4_000L
+        private const val JPEG_QUALITY = 60
+        private const val QUIET_HEARTBEAT_FRAME_MS = 25_000L
+        private const val ACTIVE_HEARTBEAT_FRAME_MS = 6_000L
+        private const val ACTIVE_WINDOW_MS = 8_000L
+        private const val IDLE_MIN_FRAME_GAP_MS = 2_500L
+        private const val QUIET_IDLE_DIFF_RATIO = 0.22f
+        private const val ACTIVE_DIFF_RATIO = 0.06f
+        private const val CHATTY_DIFF_RATIO = 0.05f
+        private const val TOP_EXCLUDE_FRAC = 0.065f
+        private const val VOICE_WAKE_PEAK = 1800
+        private const val VOICE_WAKE_DEBOUNCE_MS = 1_800L
+        private const val MAX_BUSY_LEAD_MS = 12_000L
+        private const val HW_DRAIN_MS = 220L
+        private const val ROOM_TAIL_MS = 380L
+        private const val TRANSCRIPT_SPLIT_MS = 2_500L
+        private const val POINTER_HIDE_MS = 1_200L
+        private const val QUEUE_CAPACITY = 200
 
         private val HEADSETS = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET,
@@ -108,6 +131,7 @@ class GeminiLiveService : Service() {
             val model = GeminiConfig.model(app)
             val voice = GeminiConfig.voice(app)
             val thinking = GeminiConfig.thinking(app)
+            val quiet = GeminiConfig.quietMode(app)
             val client = OkHttpClient.Builder()
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.SECONDS)
@@ -125,6 +149,7 @@ class GeminiLiveService : Service() {
                         screenW = 1080,
                         screenH = 2400,
                         includeTools = true,
+                        quietMode = quiet,
                     )
                     webSocket.send(setup)
                 }
@@ -184,6 +209,8 @@ class GeminiLiveService : Service() {
         }
     }
 
+    private class PcmChunk(val bytes: ByteArray, val durationMs: Long)
+
     private val thread = HandlerThread("GeminiLive").apply { start() }
     private val worker = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
@@ -202,12 +229,15 @@ class GeminiLiveService : Service() {
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var audioTrack: AudioTrack? = null
-    private val audioQueue = ArrayBlockingQueue<ByteArray>(240)
+    private val audioQueue = ArrayBlockingQueue<PcmChunk>(QUEUE_CAPACITY)
+    private val gateLock = Any()
     private var playThread: Thread? = null
     private var audioThread: Thread? = null
     private var frameThread: HandlerThread? = null
     private var frameHandler: Handler? = null
     private var prevAudioMode = AudioManager.MODE_NORMAL
+    private var audioModeChanged = false
+
     @Volatile private var micChunksSent = 0
     @Volatile private var serverAudioCount = 0
     @Volatile private var framesSentCount = 0
@@ -217,20 +247,49 @@ class GeminiLiveService : Service() {
     @Volatile private var lastTranscriptChunkMs = 0L
     @Volatile private var echoGateSkips = 0
     @Volatile private var useHeadset = false
+    @Volatile private var quietMode = true
+    @Volatile private var activeWindowUntilMs = 0L
+    @Volatile private var lastVoiceWakeMs = 0L
 
     @Volatile private var started = false
     @Volatile private var finished = false
     @Volatile private var setupReady = false
     @Volatile private var forceNextFrame = true
-    @Volatile private var lastFrameHash = 0L
+    @Volatile private var lastFrameGrid: IntArray? = null
     @Volatile private var lastSentFrameMs = 0L
+    @Volatile private var capWCurrent = 0
+    @Volatile private var capHCurrent = 0
 
     private var onSpeaker = false
     private var foregroundPkg: String? = null
     private val transcriptBuf = StringBuilder()
     private var lastBannerAtMs = 0L
-    private var screenW = 1440
-    private var screenH = 3088
+    @Volatile private var screenW = 1440
+    @Volatile private var screenH = 3088
+
+    private val hidePointerTask = Runnable { overlay?.hidePointer() }
+
+    private val framePollTask = object : Runnable {
+        override fun run() {
+            if (finished || !setupReady) return
+            val reader = imageReader
+            val cw = capWCurrent
+            val ch = capHCurrent
+            if (reader != null && cw > 0 && ch > 0) {
+                if (orientationChanged(cw, ch)) {
+                    rebuildVirtualDisplayLocked()
+                } else {
+                    sendLatestFrame(reader, cw, ch)
+                }
+            }
+            val delay = if (quietMode && System.currentTimeMillis() > activeWindowUntilMs) {
+                IDLE_MIN_FRAME_GAP_MS
+            } else {
+                GeminiConfig.frameIntervalMs(this@GeminiLiveService)
+            }
+            frameHandler?.postDelayed(this, delay)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -246,6 +305,7 @@ class GeminiLiveService : Service() {
         if (started) return
         started = true
         current = this
+        quietMode = GeminiConfig.quietMode(this)
         goForeground("Gemini Live 连接中…")
         GeminiState.set(GeminiState.Phase.Connecting)
 
@@ -263,14 +323,16 @@ class GeminiLiveService : Service() {
         }
         a11y = service
         typist = Typist(service)
-        val bounds = service.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
-        screenW = bounds.width()
-        screenH = bounds.height()
+        runCatching {
+            val bounds = service.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
+            screenW = bounds.width()
+            screenH = bounds.height()
+        }
 
         val view = SkydiveOverlay(service, onStop = { stop(this) }, onToggleMic = {}, onType = {})
         overlay = view
         view.show()
-        view.setStatus("Gemini 连接中")
+        view.setStatus("连接中")
 
         worker.post { connect(key, projData, service) }
     }
@@ -303,19 +365,31 @@ class GeminiLiveService : Service() {
         val model = GeminiConfig.model(this)
         val voice = GeminiConfig.voice(this)
         val thinking = GeminiConfig.thinking(this)
-        val mem = SkydiveMemory.buildOpeningWithStats(this)
+        val quiet = GeminiConfig.quietMode(this)
+        quietMode = quiet
+        // Quiet mode excludes old unpinned auto-replies so verbose history doesn't infect prompts.
+        val mem = SkydiveMemory.buildOpeningWithStats(this, includeAutoReplies = !quiet)
         if (mem != null) {
             SkydiveMemory.markInjected(this, mem.first.length, mem.second)
-            Log.i(TAG, "Memory injected chars=${mem.first.length} stats=${mem.second}")
+            Log.i(TAG, "Memory injected chars=${mem.first.length} quiet=$quiet stats=${mem.second}")
         }
-        val setupJson = GeminiProtocol.buildSetupJson(model, voice, thinking, mem?.first, screenW, screenH, includeTools = true)
+        val setupJson = GeminiProtocol.buildSetupJson(
+            model = model,
+            voiceName = voice,
+            thinking = thinking,
+            memoryPrompt = mem?.first,
+            screenW = screenW,
+            screenH = screenH,
+            includeTools = true,
+            quietMode = quiet,
+        )
 
         val req = Request.Builder().url(GeminiProtocol.wsUrl(apiKey)).build()
         ws = httpClient.newWebSocket(
             req,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    Log.i(TAG, "WS opened, sending setup for $model")
+                    Log.i(TAG, "WS opened, sending setup for $model quiet=$quiet")
                     webSocket.send(setupJson)
                 }
 
@@ -340,7 +414,6 @@ class GeminiLiveService : Service() {
             },
         )
         worker.postDelayed({ finish("已达单次 30 分钟上限", userStop = false) }, MAX_SESSION_MS)
-        // Return home if Portal is currently on top so Gemini immediately sees the launcher
         if (service.rootInActiveWindow?.packageName == packageName) {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
         }
@@ -367,7 +440,8 @@ class GeminiLiveService : Service() {
                 is GeminiProtocol.ServerEvent.Transcript -> appendTranscript(ev.text)
                 is GeminiProtocol.ServerEvent.UserHeard -> {
                     Log.i(TAG, "RX userHeard=${ev.text}")
-                    if (!isEchoGated() && transcriptBuf.isEmpty()) {
+                    // In quiet mode, avoid flashing "听到：..." on Dynamic Island.
+                    if (!quietMode && !isEchoGated() && transcriptBuf.isEmpty()) {
                         main.post { overlay?.banner("听到：${ev.text}") }
                     }
                 }
@@ -391,28 +465,32 @@ class GeminiLiveService : Service() {
     }
 
     private fun onSessionLive() {
-        Log.i(TAG, "Gemini Live session ready")
+        Log.i(TAG, "Gemini Live session ready (quiet=$quietMode)")
+        activeWindowUntilMs = System.currentTimeMillis() + 3_000L
         useSpeaker()
         setupAudioTrack()
         startAudioCapture()
         startScreenCapture()
         SkydiveMemory.beginSession()
         GeminiState.set(GeminiState.Phase.Live)
-        goForeground("Gemini 聆听中")
-        main.post { overlay?.setStatus("聆听中") }
+        goForeground(if (quietMode) "Gemini 就绪" else "Gemini 聆听中")
+        main.post { overlay?.setStatus(if (quietMode) "就绪" else "聆听中") }
         worker.post(watchAppSwitch)
-        // Immediate greeting so user hears audio & sees Dynamic Island confirm end-to-end connection!
-        worker.postDelayed({
-            if (!finished && setupReady) {
-                val ok = ws?.send(GeminiProtocol.buildGreetingJson()) == true
-                Log.i(TAG, "Sent initial greeting ok=$ok")
-            }
-        }, 350L)
+
+        // Quiet worker starts silently like ChatGPT Skydive unless user enables greeting explicitly.
+        if (GeminiConfig.sendGreeting(this)) {
+            worker.postDelayed({
+                if (!finished && setupReady) {
+                    val ok = ws?.send(GeminiProtocol.buildGreetingJson()) == true
+                    Log.i(TAG, "Sent initial greeting ok=$ok")
+                }
+            }, 350L)
+        }
     }
 
     private fun appendTranscript(chunk: String) {
         val now = System.currentTimeMillis()
-        if (now - lastTranscriptChunkMs > 900L && transcriptBuf.isNotEmpty()) {
+        if (now - lastTranscriptChunkMs > TRANSCRIPT_SPLIT_MS && transcriptBuf.isNotEmpty()) {
             flushTranscriptToMemory()
         }
         lastTranscriptChunkMs = now
@@ -443,13 +521,15 @@ class GeminiLiveService : Service() {
             if (pkg != null && pkg != packageName) {
                 if (foregroundPkg != null && pkg != foregroundPkg) {
                     runCatching { SkydiveMemory.recordAppSwitch(this@GeminiLiveService, foregroundPkg, pkg) }
-                    forceNextFrame = true
+                    wakeFrameCapture(delayMs = 150L, extendActiveMs = ACTIVE_WINDOW_MS)
                 }
                 foregroundPkg = pkg
             }
-            val bounds = service.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
-            screenW = bounds.width()
-            screenH = bounds.height()
+            runCatching {
+                val bounds = service.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
+                screenW = bounds.width()
+                screenH = bounds.height()
+            }
             worker.postDelayed(this, 300L)
         }
     }
@@ -463,27 +543,32 @@ class GeminiLiveService : Service() {
 
     private fun isEchoGated(): Boolean {
         if (useHeadset) return false
-        return audioQueue.isNotEmpty() || System.currentTimeMillis() < (playbackBusyUntilMs + 550L)
+        return audioQueue.isNotEmpty() || System.currentTimeMillis() < (playbackBusyUntilMs + ROOM_TAIL_MS)
     }
 
     private fun useSpeaker() {
         val audio = getSystemService(AudioManager::class.java) ?: return
         useHeadset = isHeadsetConnected()
         runCatching {
-            prevAudioMode = audio.mode
+            if (!audioModeChanged) {
+                prevAudioMode = audio.mode
+                audioModeChanged = true
+            }
             audio.mode = AudioManager.MODE_IN_COMMUNICATION
             if (audio.isMicrophoneMute) audio.isMicrophoneMute = false
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        val devices = audio.availableCommunicationDevices
-        if (audio.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE || useHeadset) return
-        val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ?: return
+        if (useHeadset) return
+        val curType = audio.communicationDevice?.type
+        if (curType != null && curType != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) return
+        val speaker = audio.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ?: return
         onSpeaker = audio.setCommunicationDevice(speaker)
         Log.i(TAG, "Speaker route=$onSpeaker headset=$useHeadset mode=${audio.mode} callVol=${audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}")
     }
 
     private fun setupAudioTrack() {
         val minBuf = AudioTrack.getMinBufferSize(OUT_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val bufSize = max(minBuf * 2, 19_200) // ~400ms at 24kHz PCM16 (low tail latency)
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -498,16 +583,25 @@ class GeminiLiveService : Service() {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build(),
             )
-            .setBufferSizeInBytes(max(minBuf * 3, OUT_RATE * 2))
+            .setBufferSizeInBytes(bufSize)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         track.play()
         audioTrack = track
         playThread = Thread({
             while (!finished) {
-                val pcm = runCatching { audioQueue.poll(200, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                val chunk = runCatching { audioQueue.poll(200, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
                 val t = audioTrack ?: break
-                runCatching { t.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING) }
+                runCatching { t.write(chunk.bytes, 0, chunk.bytes.size, AudioTrack.WRITE_BLOCKING) }
+                // Sync busy deadline back down once queue drains so the mic never stays wedged.
+                if (audioQueue.isEmpty()) {
+                    synchronized(gateLock) {
+                        val drainedAt = System.currentTimeMillis() + HW_DRAIN_MS
+                        if (playbackBusyUntilMs > drainedAt) {
+                            playbackBusyUntilMs = drainedAt
+                        }
+                    }
+                }
             }
         }, "GeminiPlay").apply { isDaemon = true; start() }
     }
@@ -515,19 +609,26 @@ class GeminiLiveService : Service() {
     private fun playAudioChunk(base64: String) {
         val bytes = runCatching { Base64.decode(base64, Base64.DEFAULT) }.getOrNull() ?: return
         if (bytes.isEmpty()) return
-        // Reserve playback duration immediately so the mic echo gate closes BEFORE audio hits the speaker!
         val chunkMs = max(20L, (bytes.size * 1000L) / (OUT_RATE * 2L))
-        val now = System.currentTimeMillis()
-        playbackBusyUntilMs = max(playbackBusyUntilMs, now) + chunkMs
-        if (!audioQueue.offer(bytes)) {
-            audioQueue.poll()
-            audioQueue.offer(bytes)
+        val item = PcmChunk(bytes, chunkMs)
+        synchronized(gateLock) {
+            val now = System.currentTimeMillis()
+            var droppedMs = 0L
+            if (!audioQueue.offer(item)) {
+                val dropped = audioQueue.poll()
+                if (dropped != null) droppedMs = dropped.durationMs
+                if (!audioQueue.offer(item)) return
+            }
+            val base = max(playbackBusyUntilMs - droppedMs, now)
+            playbackBusyUntilMs = (base + chunkMs).coerceAtMost(now + MAX_BUSY_LEAD_MS)
         }
     }
 
     private fun flushPlayback() {
-        audioQueue.clear()
-        playbackBusyUntilMs = 0L
+        synchronized(gateLock) {
+            audioQueue.clear()
+            playbackBusyUntilMs = 0L
+        }
         audioTrack?.let { t ->
             runCatching {
                 t.pause()
@@ -580,9 +681,15 @@ class GeminiLiveService : Service() {
                         i += 2
                     }
                     if (peak > micPeak) micPeak = peak
+                    val now = System.currentTimeMillis()
                     if (isEchoGated()) {
                         echoGateSkips++
                     } else {
+                        // The moment user starts speaking, wake a fresh frame so Gemini sees current screen!
+                        if (peak >= VOICE_WAKE_PEAK && now - lastVoiceWakeMs >= VOICE_WAKE_DEBOUNCE_MS) {
+                            lastVoiceWakeMs = now
+                            wakeFrameCapture(delayMs = 0L, extendActiveMs = ACTIVE_WINDOW_MS)
+                        }
                         val socket = ws
                         if (socket != null && socket.queueSize() < 512_000L) {
                             val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
@@ -590,11 +697,15 @@ class GeminiLiveService : Service() {
                             micChunksSent++
                         }
                     }
-                    val now = System.currentTimeMillis()
                     if (now - lastDiagMs >= 3000L) {
                         lastDiagMs = now
-                        useHeadset = isHeadsetConnected()
-                        Log.i(TAG, "DIAG txAudio=$micChunksSent gated=$echoGateSkips txFrames=$framesSentCount micPeak=$micPeak rxAudio=$serverAudioCount")
+                        val prevHeadset = useHeadset
+                        val nowHeadset = isHeadsetConnected()
+                        useHeadset = nowHeadset
+                        if (prevHeadset && !nowHeadset) {
+                            worker.post { useSpeaker() }
+                        }
+                        Log.i(TAG, "DIAG txAudio=$micChunksSent gated=$echoGateSkips txFrames=$framesSentCount micPeak=$micPeak rxAudio=$serverAudioCount quiet=$quietMode")
                         micPeak = 0
                     }
                 } else if (n < 0) {
@@ -605,19 +716,44 @@ class GeminiLiveService : Service() {
         }, "GeminiMic").apply { isDaemon = true; start() }
     }
 
-    // --- Screen Capture (scaled JPEG <= 768px + change dedup to save 65K TPM) ---
+    // --- Screen Capture (excludes status bar & Dynamic Island; wakes on speech/tool/app switch) ---
+
+    private fun computeCapDims(): Pair<Int, Int> {
+        val sw = screenW.coerceAtLeast(1)
+        val sh = screenH.coerceAtLeast(1)
+        val maxSide = max(sw, sh)
+        val scale = if (maxSide > MAX_FRAME_EDGE) MAX_FRAME_EDGE.toFloat() / maxSide else 1f
+        return (sw * scale).roundToInt().coerceAtLeast(160) to (sh * scale).roundToInt().coerceAtLeast(160)
+    }
+
+    private fun orientationChanged(cw: Int, ch: Int): Boolean =
+        (screenW > screenH) != (cw > ch)
 
     private fun startScreenCapture() {
-        val mp = projection ?: return
         val ft = HandlerThread("GeminiFrames").apply { start() }
         val fh = Handler(ft.looper)
         frameThread = ft
         frameHandler = fh
+        fh.post {
+            if (finished || !setupReady) return@post
+            rebuildVirtualDisplayLocked()
+            fh.post(framePollTask)
+        }
+    }
 
-        val maxSide = max(screenW, screenH).coerceAtLeast(1)
-        val scale = if (maxSide > MAX_FRAME_EDGE) MAX_FRAME_EDGE.toFloat() / maxSide else 1f
-        val capW = (screenW * scale).roundToInt().coerceAtLeast(160)
-        val capH = (screenH * scale).roundToInt().coerceAtLeast(160)
+    private fun rebuildVirtualDisplayLocked() {
+        val mp = projection ?: return
+        val fh = frameHandler ?: return
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        runCatching { imageReader?.close() }
+        imageReader = null
+
+        val (capW, capH) = computeCapDims()
+        capWCurrent = capW
+        capHCurrent = capH
+        lastFrameGrid = null
+        forceNextFrame = true
         val dpi = resources.displayMetrics.densityDpi
 
         val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
@@ -628,54 +764,90 @@ class GeminiLiveService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader.surface, null, fh,
         )
+        Log.i(TAG, "VirtualDisplay created ${capW}x${capH}")
+    }
 
-        fh.post(object : Runnable {
-            override fun run() {
-                if (finished || !setupReady) return
-                sendLatestFrame(reader, capW, capH)
-                fh.postDelayed(this, GeminiConfig.frameIntervalMs(this@GeminiLiveService))
+    private fun wakeFrameCapture(delayMs: Long, extendActiveMs: Long = ACTIVE_WINDOW_MS) {
+        val now = System.currentTimeMillis()
+        if (now + extendActiveMs > activeWindowUntilMs) {
+            activeWindowUntilMs = now + extendActiveMs
+        }
+        forceNextFrame = true
+        val fh = frameHandler ?: return
+        fh.removeCallbacks(framePollTask)
+        fh.postDelayed(framePollTask, delayMs)
+    }
+
+    private fun sampleDiffRatio(bmp: Bitmap, capW: Int, capH: Int, prev: IntArray?): Pair<IntArray, Float> {
+        // Exclude top 6.5% (status bar clock, VPN speed, battery, camera cutout, and Dynamic Island!).
+        val yStart = (capH * TOP_EXCLUDE_FRAC).toInt().coerceIn(0, (capH - 2).coerceAtLeast(0))
+        val cols = 16
+        val rows = 20
+        val grid = IntArray(cols * rows)
+        val spanY = (capH - yStart).coerceAtLeast(1)
+        var diffCount = 0
+        var idx = 0
+        for (ry in 0 until rows) {
+            val y = (yStart + (ry * spanY) / rows).coerceIn(0, capH - 1)
+            for (cx in 0 until cols) {
+                val x = ((cx * capW) / cols).coerceIn(0, capW - 1)
+                val p = bmp.getPixel(x, y)
+                // Quantize RGB to 4-bit per channel so minor compression/cursor/anti-alias jitter is ignored.
+                val q = (((p shr 20) and 0xF) shl 8) or (((p shr 12) and 0xF) shl 4) or ((p shr 4) and 0xF)
+                grid[idx] = q
+                if (prev != null && prev.size == grid.size && prev[idx] != q) diffCount++
+                idx++
             }
-        })
+        }
+        val ratio = if (prev == null || prev.size != grid.size) 1f else diffCount.toFloat() / grid.size.toFloat()
+        return grid to ratio
     }
 
     private fun sendLatestFrame(reader: ImageReader, capW: Int, capH: Int) {
         val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
+        var bmp: Bitmap? = null
+        var cropped: Bitmap? = null
         try {
             val plane = img.planes[0]
             val buf = plane.buffer
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
             val rowPadding = rowStride - pixelStride * capW
-            val bmp = Bitmap.createBitmap(capW + rowPadding / pixelStride, capH, Bitmap.Config.ARGB_8888)
+            bmp = Bitmap.createBitmap(capW + rowPadding / pixelStride, capH, Bitmap.Config.ARGB_8888)
             bmp.copyPixelsFromBuffer(buf)
-            val cropped = if (rowPadding > 0) Bitmap.createBitmap(bmp, 0, 0, capW, capH).also { bmp.recycle() } else bmp
-
-            // Sampled pixel hash to skip static unchanged frames (saves huge TPM on Free tier!)
-            var hash = 1125899906842597L
-            val stepX = (capW / 16).coerceAtLeast(1)
-            val stepY = (capH / 24).coerceAtLeast(1)
-            var y = 0
-            while (y < capH) {
-                var x = 0
-                while (x < capW) {
-                    hash = hash * 31L + cropped.getPixel(x, y).toLong()
-                    x += stepX
+            cropped = if (rowPadding > 0) {
+                Bitmap.createBitmap(bmp, 0, 0, capW, capH).also {
+                    bmp?.recycle()
+                    bmp = null
                 }
-                y += stepY
+            } else {
+                bmp.also { bmp = null }
             }
+
+            val (grid, diffRatio) = sampleDiffRatio(cropped!!, capW, capH, lastFrameGrid)
             val now = System.currentTimeMillis()
-            val unchanged = !forceNextFrame && hash == lastFrameHash && (now - lastSentFrameMs) < HEARTBEAT_FRAME_MS
-            if (unchanged) {
-                cropped.recycle()
-                return
+            val elapsed = now - lastSentFrameMs
+            val isActive = now <= activeWindowUntilMs
+            val threshold = when {
+                !quietMode -> CHATTY_DIFF_RATIO
+                isActive -> ACTIVE_DIFF_RATIO
+                else -> QUIET_IDLE_DIFF_RATIO
             }
-            lastFrameHash = hash
+            val heartbeatMs = when {
+                !quietMode -> ACTIVE_HEARTBEAT_FRAME_MS
+                isActive -> ACTIVE_HEARTBEAT_FRAME_MS
+                else -> QUIET_HEARTBEAT_FRAME_MS
+            }
+
+            val shouldSend = forceNextFrame || diffRatio >= threshold || elapsed >= heartbeatMs
+            if (!shouldSend) return
+
+            lastFrameGrid = grid
             lastSentFrameMs = now
             forceNextFrame = false
 
             val baos = ByteArrayOutputStream()
-            cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
-            cropped.recycle()
+            cropped!!.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
             val socket = ws
             if (socket != null && socket.queueSize() < 512_000L) {
                 val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
@@ -685,6 +857,8 @@ class GeminiLiveService : Service() {
         } catch (t: Throwable) {
             Log.w(TAG, "frame encode err: ${t.message}")
         } finally {
+            cropped?.recycle()
+            bmp?.recycle()
             img.close()
         }
     }
@@ -694,20 +868,35 @@ class GeminiLiveService : Service() {
     private fun canControl(): Boolean {
         val kg = getSystemService(KeyguardManager::class.java)
         if (kg?.isKeyguardLocked == true) return false
-        val pkg = runCatching { a11y?.rootInActiveWindow?.packageName?.toString() }.getOrNull() ?: return true
-        return pkg !in DeviceHands.BLOCKED
+        val service = a11y ?: return false
+        val rootPkg = runCatching { service.rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        if (rootPkg != null) return rootPkg !in DeviceHands.BLOCKED
+        val appWin = runCatching {
+            service.windows.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        }.getOrNull()
+        if (appWin != null) {
+            val winPkg = runCatching { appWin.root?.packageName?.toString() }.getOrNull() ?: return false
+            return winPkg !in DeviceHands.BLOCKED
+        }
+        return true
+    }
+
+    private fun schedulePointerHide() {
+        main.removeCallbacks(hidePointerTask)
+        main.postDelayed(hidePointerTask, POINTER_HIDE_MS)
     }
 
     private fun handleToolCalls(calls: List<GeminiProtocol.ToolCallItem>) {
         val service = a11y ?: return
         val results = mutableListOf<Triple<String, String, String>>()
+        var launchedApp = false
         for (c in calls) {
             val msg = when (c.name) {
                 "tap" -> execTap(service, c)
                 "swipe" -> execSwipe(service, c)
                 "type_text" -> execType(c)
                 "press_key" -> execKey(service, c)
-                "open_app" -> execOpenApp(c)
+                "open_app" -> execOpenApp(c).also { if (it.startsWith("opened ")) launchedApp = true }
                 "show_note" -> {
                     val t = c.args.optString("text").trim()
                     if (t.isNotEmpty()) main.post { overlay?.banner(t) }
@@ -718,8 +907,8 @@ class GeminiLiveService : Service() {
             results += Triple(c.id, c.name, msg)
         }
         ws?.send(GeminiProtocol.buildToolResponseJson(results))
-        // Immediately schedule a fresh screenshot so Gemini sees the result quickly!
-        worker.postDelayed({ forceNextFrame = true }, 260L)
+        // Immediately wake frame capture so multi-step actions stay fast!
+        wakeFrameCapture(delayMs = if (launchedApp) 650L else 280L, extendActiveMs = ACTIVE_WINDOW_MS)
     }
 
     private fun execTap(service: AccessibilityService, c: GeminiProtocol.ToolCallItem): String {
@@ -730,7 +919,10 @@ class GeminiLiveService : Service() {
         val x = GeminiProtocol.scaleNormToPx(nx, screenW)
         val y = GeminiProtocol.scaleNormToPx(ny, screenH)
         val hold = c.args.optLong("hold_ms", 60L).coerceIn(30L, 1500L)
-        main.post { overlay?.movePointer(x, y, press = true) }
+        main.post {
+            overlay?.movePointer(x, y, press = true)
+            schedulePointerHide()
+        }
         val stroke = GestureDescription.StrokeDescription(Path().apply { moveTo(x, y) }, 0, hold)
         val ok = service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, main)
         if (ok) {
@@ -746,7 +938,10 @@ class GeminiLiveService : Service() {
         val y1 = GeminiProtocol.scaleNormToPx(c.args.optDouble("y1", 700.0), screenH).coerceIn(screenH * 0.06f, screenH * 0.92f)
         val x2 = GeminiProtocol.scaleNormToPx(c.args.optDouble("x2", 500.0), screenW)
         val y2 = GeminiProtocol.scaleNormToPx(c.args.optDouble("y2", 250.0), screenH).coerceIn(screenH * 0.06f, screenH * 0.92f)
-        main.post { overlay?.movePointer(x2, y2, press = false) }
+        main.post {
+            overlay?.movePointer(x2, y2, press = false)
+            schedulePointerHide()
+        }
         val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
         val stroke = GestureDescription.StrokeDescription(path, 0, 280L)
         val ok = service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, main)
@@ -761,7 +956,7 @@ class GeminiLiveService : Service() {
         if (!canControl()) return "blocked on protected/locked screen"
         val text = c.args.optString("text")
         if (text.isEmpty()) return "empty text"
-        val latch = java.util.concurrent.CountDownLatch(1)
+        val latch = CountDownLatch(1)
         var outcome = Outcome.REFUSED
         main.post {
             outcome = runCatching { typist?.type(text) ?: Outcome.REFUSED }.getOrDefault(Outcome.REFUSED)
@@ -783,7 +978,7 @@ class GeminiLiveService : Service() {
             "recents", "overview" -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
             else -> {
                 if (!canControl()) return "blocked on protected/locked screen"
-                val latch = java.util.concurrent.CountDownLatch(1)
+                val latch = CountDownLatch(1)
                 var out = Outcome.REFUSED
                 main.post {
                     out = runCatching { typist?.key(KeyChord(k)) ?: Outcome.REFUSED }.getOrDefault(Outcome.REFUSED)
@@ -798,8 +993,8 @@ class GeminiLiveService : Service() {
     }
 
     private fun execOpenApp(c: GeminiProtocol.ToolCallItem): String {
-        val target = c.args.optString("name").trim()
-        if (target.isEmpty()) return "empty app name"
+        val raw = c.args.optString("name").trim().trim('"', '\'', '“', '”', '「', '」')
+        if (raw.isEmpty()) return "empty app name"
         val pm = packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -809,18 +1004,21 @@ class GeminiLiveService : Service() {
             pm.queryIntentActivities(intent, 0)
         }
         val match = resolved.firstOrNull {
-            it.loadLabel(pm).toString().equals(target, ignoreCase = true)
+            it.loadLabel(pm).toString().equals(raw, ignoreCase = true)
         } ?: resolved.firstOrNull {
-            it.loadLabel(pm).toString().contains(target, ignoreCase = true)
-        } ?: return "app not found: $target"
+            it.loadLabel(pm).toString().contains(raw, ignoreCase = true)
+        } ?: resolved.firstOrNull {
+            it.activityInfo.packageName.equals(raw, ignoreCase = true)
+        } ?: return "app not found: $raw"
 
         val pkg = match.activityInfo.packageName
         if (pkg == packageName) return "refused"
         val launch = pm.getLaunchIntentForPackage(pkg)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) ?: return "no launch intent"
         val started = runCatching { startActivity(launch) }
         if (started.isFailure) return "launch failed: ${started.exceptionOrNull()?.message}"
-        runCatching { SkydiveMemory.recordAction(this, "打开APP[${match.loadLabel(pm)}]") }
-        return "opened ${match.loadLabel(pm)}"
+        val label = match.loadLabel(pm).toString()
+        runCatching { SkydiveMemory.recordAction(this, "打开APP[$label]") }
+        return "opened $label"
     }
 
     // --- Shutdown ---
@@ -831,25 +1029,45 @@ class GeminiLiveService : Service() {
         setupReady = false
         worker.removeCallbacksAndMessages(null)
         frameHandler?.removeCallbacksAndMessages(null)
+        main.removeCallbacks(hidePointerTask)
         runCatching { flushTranscriptToMemory() }
         runCatching { SkydiveMemory.endSession(this) }
         runCatching { ws?.close(1000, "stopped") }
         ws = null
-        runCatching { audioRecord?.stop(); audioRecord?.release() }
+
+        val rec = audioRecord
         audioRecord = null
+        runCatching { rec?.stop() }
+        val at = audioThread
+        audioThread = null
+        runCatching { at?.join(350L) }
+        runCatching { rec?.release() }
+
         runCatching { echoCanceler?.release() }
         echoCanceler = null
-        audioQueue.clear()
+
+        synchronized(gateLock) {
+            audioQueue.clear()
+            playbackBusyUntilMs = 0L
+        }
+        val pt = playThread
+        playThread = null
+        runCatching { audioTrack?.pause(); audioTrack?.flush(); audioTrack?.stop() }
+        runCatching { pt?.join(350L) }
+        runCatching { audioTrack?.release() }
+        audioTrack = null
+
         getSystemService(AudioManager::class.java)?.let { audio ->
             if (onSpeaker && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching { audio.clearCommunicationDevice() }
             }
-            runCatching { audio.mode = prevAudioMode }
+            if (audioModeChanged) {
+                runCatching { audio.mode = prevAudioMode }
+                audioModeChanged = false
+            }
         }
         onSpeaker = false
-        runCatching { audioTrack?.stop(); audioTrack?.release() }
-        audioTrack = null
-        playThread = null
+
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
@@ -858,6 +1076,8 @@ class GeminiLiveService : Service() {
         projection = null
         runCatching { frameThread?.quitSafely() }
         frameThread = null
+        frameHandler = null
+
         main.post {
             overlay?.close()
             overlay = null
@@ -869,10 +1089,15 @@ class GeminiLiveService : Service() {
     }
 
     override fun onDestroy() {
-        worker.post {
-            if (!finished) finish(null, userStop = true)
-            thread.quitSafely()
+        if (!finished) {
+            val done = CountDownLatch(1)
+            worker.post {
+                runCatching { finish(null, userStop = true) }
+                done.countDown()
+            }
+            runCatching { done.await(1500L, TimeUnit.MILLISECONDS) }
         }
+        worker.post { thread.quitSafely() }
         if (current === this) current = null
         super.onDestroy()
     }

@@ -121,11 +121,12 @@ class SkydiveCard(private val activity: Activity) {
             else -> "Gemini Live · 开始通话"
         }
         val modelShort = GeminiConfig.model(app).removePrefix("models/")
+        val modeTag = if (GeminiConfig.quietMode(app)) "安静干活" else "简短对话"
         binding.geminiStatus.text = when {
             gPhase is GeminiState.Phase.Connecting -> "正在连接 $modelShort …"
-            gPhase is GeminiState.Phase.Live -> "Gemini 通话中 · 共享纯黑灵动岛与本机记忆"
+            gPhase is GeminiState.Phase.Live -> "Gemini 通话中（$modeTag）· 共享灵动岛与记忆"
             gPhase is GeminiState.Phase.Ended -> "上次结束：${gPhase.message}"
-            hasKey -> "已加密保存 Key（${GeminiConfig.maskedKey(app)}）· $modelShort · 复用灵动岛与记忆"
+            hasKey -> "已加密保存 Key（${GeminiConfig.maskedKey(app)}）· $modelShort · $modeTag"
             else -> "备用实时语音控屏（硬件 AES-256 加密存 Key，点击右侧齿轮配置）"
         }
     }
@@ -240,6 +241,22 @@ class SkydiveCard(private val activity: Activity) {
             }
             root.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         }
+
+        root.addView(SwitchCompat(activity).apply {
+            text = "安静干活模式（推荐：问了才答，干活闭嘴）"
+            isChecked = GeminiConfig.quietMode(app)
+            setOnCheckedChangeListener { _, checked ->
+                GeminiConfig.setQuietMode(app, checked)
+                renderGemini()
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        root.addView(SwitchCompat(activity).apply {
+            text = "启动时主动打招呼（默认关闭，静默就绪）"
+            isChecked = GeminiConfig.sendGreeting(app)
+            setOnCheckedChangeListener { _, checked ->
+                GeminiConfig.setSendGreeting(app, checked)
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(2) })
 
         addPicker("Live 模型", GeminiConfig.MODELS, GeminiConfig.MODEL_LABELS, { GeminiConfig.model(app) }) {
             GeminiConfig.setModel(app, it)

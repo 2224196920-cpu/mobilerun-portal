@@ -798,7 +798,7 @@ internal object SkydiveMemory {
     // --- Prompt Construction (Multi-Session + Categorized + Dated) ---
 
     @Synchronized
-    fun buildOpeningWithStats(context: Context): Pair<String, String>? {
+    fun buildOpeningWithStats(context: Context, includeAutoReplies: Boolean = true): Pair<String, String>? {
         if (!SkydiveState.memoryEnabled(context)) return null
         val data = loadLocked(context)
         val includeApps = SkydiveState.memoryAppsEnabled(context)
@@ -821,7 +821,7 @@ internal object SkydiveMemory {
             val key = canonicalKey(cleanText)
             if (key.isEmpty() || key in TRIVIAL_REPLIES || key in seenKeys) continue
             val isAutoReply = !it.pinned && it.category == CAT_REPLY
-            if (isAutoReply && (autoReplyCount >= MAX_PROMPT_AUTO_REPLIES || usedAutoReply >= BUDGET_AUTO_REPLY)) continue
+            if (isAutoReply && (!includeAutoReplies || autoReplyCount >= MAX_PROMPT_AUTO_REPLIES || usedAutoReply >= BUDGET_AUTO_REPLY)) continue
             val clipped = if (isAutoReply) cleanText.take(60) else cleanText.take(160)
             val line = if (isAutoReply) {
                 "- $clipped"
@@ -847,7 +847,7 @@ internal object SkydiveMemory {
         for (s in recentSessions.asReversed()) {
             s.apps.forEach { if (it.isNotBlank()) usedApps += it }
             val appsPart = if (s.apps.isNotEmpty()) s.apps.take(4).joinToString("→") else ""
-            val uniqueReply = s.replies.asReversed().firstOrNull { r ->
+            val uniqueReply = if (!includeAutoReplies) "" else s.replies.asReversed().firstOrNull { r ->
                 val rk = canonicalKey(r)
                 rk.length >= 3 && rk !in TRIVIAL_REPLIES && rk !in seenKeys
             }?.let { r ->
