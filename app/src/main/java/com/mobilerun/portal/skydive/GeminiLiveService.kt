@@ -213,6 +213,10 @@ class GeminiLiveService : Service() {
     @Volatile private var framesSentCount = 0
     @Volatile private var lastDiagMs = 0L
     @Volatile private var micPeak = 0
+    @Volatile private var playbackBusyUntilMs = 0L
+    @Volatile private var lastTranscriptChunkMs = 0L
+    @Volatile private var echoGateSkips = 0
+    @Volatile private var useHeadset = false
 
     @Volatile private var started = false
     @Volatile private var finished = false
@@ -363,7 +367,9 @@ class GeminiLiveService : Service() {
                 is GeminiProtocol.ServerEvent.Transcript -> appendTranscript(ev.text)
                 is GeminiProtocol.ServerEvent.UserHeard -> {
                     Log.i(TAG, "RX userHeard=${ev.text}")
-                    main.post { overlay?.banner("听到：${ev.text}") }
+                    if (!isEchoGated() && transcriptBuf.isEmpty()) {
+                        main.post { overlay?.banner("听到：${ev.text}") }
+                    }
                 }
                 is GeminiProtocol.ServerEvent.Interrupted -> {
                     flushPlayback()
@@ -405,10 +411,14 @@ class GeminiLiveService : Service() {
     }
 
     private fun appendTranscript(chunk: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastTranscriptChunkMs > 900L && transcriptBuf.isNotEmpty()) {
+            flushTranscriptToMemory()
+        }
+        lastTranscriptChunkMs = now
         transcriptBuf.append(chunk)
         Log.i(TAG, "RX transcript+=${chunk.take(60)}")
-        val now = System.currentTimeMillis()
-        if (now - lastBannerAtMs >= 450L) {
+        if (now - lastBannerAtMs >= 400L) {
             lastBannerAtMs = now
             val text = transcriptBuf.toString().trim()
             if (text.isNotEmpty()) main.post { overlay?.banner(text) }
@@ -446,8 +456,19 @@ class GeminiLiveService : Service() {
 
     // --- Audio (16kHz PCM16 in / 24kHz PCM16 out) ---
 
+    private fun isHeadsetConnected(): Boolean {
+        val audio = getSystemService(AudioManager::class.java) ?: return false
+        return audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in HEADSETS }
+    }
+
+    private fun isEchoGated(): Boolean {
+        if (useHeadset) return false
+        return audioQueue.isNotEmpty() || System.currentTimeMillis() < (playbackBusyUntilMs + 550L)
+    }
+
     private fun useSpeaker() {
         val audio = getSystemService(AudioManager::class.java) ?: return
+        useHeadset = isHeadsetConnected()
         runCatching {
             prevAudioMode = audio.mode
             audio.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -455,10 +476,10 @@ class GeminiLiveService : Service() {
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val devices = audio.availableCommunicationDevices
-        if (audio.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE || devices.any { it.type in HEADSETS }) return
+        if (audio.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE || useHeadset) return
         val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ?: return
         onSpeaker = audio.setCommunicationDevice(speaker)
-        Log.i(TAG, "Speaker route=$onSpeaker mode=${audio.mode} callVol=${audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}")
+        Log.i(TAG, "Speaker route=$onSpeaker headset=$useHeadset mode=${audio.mode} callVol=${audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}")
     }
 
     private fun setupAudioTrack() {
@@ -494,6 +515,10 @@ class GeminiLiveService : Service() {
     private fun playAudioChunk(base64: String) {
         val bytes = runCatching { Base64.decode(base64, Base64.DEFAULT) }.getOrNull() ?: return
         if (bytes.isEmpty()) return
+        // Reserve playback duration immediately so the mic echo gate closes BEFORE audio hits the speaker!
+        val chunkMs = max(20L, (bytes.size * 1000L) / (OUT_RATE * 2L))
+        val now = System.currentTimeMillis()
+        playbackBusyUntilMs = max(playbackBusyUntilMs, now) + chunkMs
         if (!audioQueue.offer(bytes)) {
             audioQueue.poll()
             audioQueue.offer(bytes)
@@ -502,6 +527,7 @@ class GeminiLiveService : Service() {
 
     private fun flushPlayback() {
         audioQueue.clear()
+        playbackBusyUntilMs = 0L
         audioTrack?.let { t ->
             runCatching {
                 t.pause()
@@ -554,16 +580,21 @@ class GeminiLiveService : Service() {
                         i += 2
                     }
                     if (peak > micPeak) micPeak = peak
-                    val socket = ws
-                    if (socket != null && socket.queueSize() < 512_000L) {
-                        val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
-                        socket.send(GeminiProtocol.buildAudioChunkJson(b64))
-                        micChunksSent++
+                    if (isEchoGated()) {
+                        echoGateSkips++
+                    } else {
+                        val socket = ws
+                        if (socket != null && socket.queueSize() < 512_000L) {
+                            val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
+                            socket.send(GeminiProtocol.buildAudioChunkJson(b64))
+                            micChunksSent++
+                        }
                     }
                     val now = System.currentTimeMillis()
                     if (now - lastDiagMs >= 3000L) {
                         lastDiagMs = now
-                        Log.i(TAG, "DIAG txAudio=$micChunksSent txFrames=$framesSentCount micPeak=$micPeak rxAudio=$serverAudioCount")
+                        useHeadset = isHeadsetConnected()
+                        Log.i(TAG, "DIAG txAudio=$micChunksSent gated=$echoGateSkips txFrames=$framesSentCount micPeak=$micPeak rxAudio=$serverAudioCount")
                         micPeak = 0
                     }
                 } else if (n < 0) {
