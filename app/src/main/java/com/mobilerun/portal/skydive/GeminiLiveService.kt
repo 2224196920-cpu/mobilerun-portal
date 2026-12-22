@@ -16,6 +16,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
@@ -37,6 +38,7 @@ import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import androidx.annotation.RequiresApi
@@ -99,6 +101,7 @@ class GeminiLiveService : Service() {
         private const val TRANSCRIPT_SPLIT_MS = 2_500L
         private const val POINTER_HIDE_MS = 1_200L
         private const val QUEUE_CAPACITY = 200
+        private const val ELEMENTS_PLACEHOLDER = "__ELEMENTS__"
 
         private val HEADSETS = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET,
@@ -269,6 +272,24 @@ class GeminiLiveService : Service() {
 
     private val hidePointerTask = Runnable { overlay?.hidePointer() }
 
+    // --- v1.0.15 speak-only-when-asked state (worker thread only) ---
+    private enum class Voice { UNDECIDED, SPEAK, MUTE }
+    @Volatile private var speakOnlyAsked = true
+    private var turnVoice = Voice.UNDECIDED
+    private val userUtter = StringBuilder()
+    private var lastUserHeardMs = 0L
+    private var questionPending = false
+    private val turnOut = StringBuilder()
+    private val pendingAudio = ArrayList<String>()
+    private var turnHadTools = false
+    private var turnPlayedAudio = false
+    private var decideScheduled = false
+    private val decideTask = Runnable { decideVoice(force = true) }
+
+    // --- v1.0.15 accessibility element map (Lucy-style tap-by-id) ---
+    private class Elem(val node: AccessibilityNodeInfo?, val px: Float, val py: Float, val editable: Boolean)
+    @Volatile private var elements: Map<Int, Elem> = emptyMap()
+
     private val framePollTask = object : Runnable {
         override fun run() {
             if (finished || !setupReady) return
@@ -435,12 +456,30 @@ class GeminiLiveService : Service() {
                     if (serverAudioCount == 1 || serverAudioCount % 25 == 0) {
                         Log.i(TAG, "RX audio chunk #$serverAudioCount (b64 len=${ev.base64Pcm24k.length})")
                     }
-                    playAudioChunk(ev.base64Pcm24k)
+                    routeAudio(ev.base64Pcm24k)
                 }
-                is GeminiProtocol.ServerEvent.Transcript -> appendTranscript(ev.text)
+                is GeminiProtocol.ServerEvent.Transcript -> {
+                    turnOut.append(ev.text)
+                    if (speakOnlyAsked) {
+                        if (turnVoice == Voice.UNDECIDED) {
+                            decideVoice(force = false)
+                        } else if (turnVoice == Voice.MUTE && GeminiProtocol.replyNeedsVoice(turnOut.toString(), turnHadTools)) {
+                            // Safety net: if a real failure/confirmation transcript arrives late after mute, show it on island.
+                            val msg = turnOut.toString().trim()
+                            if (msg.isNotEmpty()) main.post { overlay?.banner(msg) }
+                        }
+                    }
+                    appendTranscript(ev.text)
+                }
                 is GeminiProtocol.ServerEvent.UserHeard -> {
                     Log.i(TAG, "RX userHeard=${ev.text}")
-                    // In quiet mode, avoid flashing "听到：..." on Dynamic Island.
+                    val now = System.currentTimeMillis()
+                    if (now - lastUserHeardMs > 1_500L) userUtter.setLength(0)
+                    lastUserHeardMs = now
+                    userUtter.append(ev.text)
+                    // Each new utterance decides afresh whether the user expects a spoken answer.
+                    questionPending = GeminiProtocol.isQuestion(userUtter.toString())
+                    if (speakOnlyAsked && turnVoice == Voice.UNDECIDED && questionPending) setVoice(Voice.SPEAK)
                     if (!quietMode && !isEchoGated() && transcriptBuf.isEmpty()) {
                         main.post { overlay?.banner("听到：${ev.text}") }
                     }
@@ -448,10 +487,18 @@ class GeminiLiveService : Service() {
                 is GeminiProtocol.ServerEvent.Interrupted -> {
                     flushPlayback()
                     transcriptBuf.setLength(0)
+                    resetTurn()
                 }
-                is GeminiProtocol.ServerEvent.TurnComplete -> flushTranscriptToMemory()
+                is GeminiProtocol.ServerEvent.TurnComplete -> {
+                    if (speakOnlyAsked && turnVoice == Voice.UNDECIDED && (turnOut.isNotEmpty() || pendingAudio.isNotEmpty())) decideVoice(force = true)
+                    flushTranscriptToMemory()
+                    // A question is answered once audio was actually spoken; tool-only turns keep it pending.
+                    if (turnPlayedAudio) questionPending = false
+                    resetTurn()
+                }
                 is GeminiProtocol.ServerEvent.ToolCalls -> {
                     Log.i(TAG, "RX toolCalls=${ev.calls.joinToString { it.name }}")
+                    turnHadTools = true
                     handleToolCalls(ev.calls)
                 }
                 is GeminiProtocol.ServerEvent.Error -> finish("Gemini 报错：${ev.message.take(160)}", userStop = false)
@@ -465,7 +512,8 @@ class GeminiLiveService : Service() {
     }
 
     private fun onSessionLive() {
-        Log.i(TAG, "Gemini Live session ready (quiet=$quietMode)")
+        speakOnlyAsked = GeminiConfig.speakOnlyWhenAsked(this)
+        Log.i(TAG, "Gemini Live session ready (quiet=$quietMode speakOnlyAsked=$speakOnlyAsked)")
         activeWindowUntilMs = System.currentTimeMillis() + 3_000L
         useSpeaker()
         setupAudioTrack()
@@ -488,6 +536,60 @@ class GeminiLiveService : Service() {
         }
     }
 
+    private fun voiceAllowed(): Boolean = !speakOnlyAsked || turnVoice == Voice.SPEAK
+
+    private fun decideVoice(force: Boolean) {
+        if (!speakOnlyAsked || turnVoice != Voice.UNDECIDED) return
+        val need = questionPending || GeminiProtocol.replyNeedsVoice(turnOut.toString(), turnHadTools)
+        if (need) setVoice(Voice.SPEAK) else if (force) setVoice(Voice.MUTE)
+    }
+
+    private fun setVoice(v: Voice) {
+        if (turnVoice != Voice.UNDECIDED) return
+        turnVoice = v
+        worker.removeCallbacks(decideTask)
+        Log.i(TAG, "VOICE decision=$v question=$questionPending tools=$turnHadTools out=${turnOut.take(30)}")
+        if (v == Voice.SPEAK) {
+            for (b in pendingAudio) playAudioChunk(b)
+            if (pendingAudio.isNotEmpty()) turnPlayedAudio = true
+            val text = transcriptBuf.toString().trim()
+            if (text.isNotEmpty()) main.post { overlay?.banner(text) }
+        }
+        pendingAudio.clear()
+    }
+
+    private fun routeAudio(b64: String) {
+        if (!speakOnlyAsked) {
+            playAudioChunk(b64)
+            return
+        }
+        when (turnVoice) {
+            Voice.SPEAK -> {
+                playAudioChunk(b64)
+                turnPlayedAudio = true
+            }
+            Voice.MUTE -> Unit
+            Voice.UNDECIDED -> {
+                pendingAudio += b64
+                decideVoice(force = false)
+                if (turnVoice == Voice.UNDECIDED && !decideScheduled) {
+                    decideScheduled = true
+                    worker.postDelayed(decideTask, 950L)
+                }
+            }
+        }
+    }
+
+    private fun resetTurn() {
+        worker.removeCallbacks(decideTask)
+        turnVoice = Voice.UNDECIDED
+        turnOut.setLength(0)
+        pendingAudio.clear()
+        turnHadTools = false
+        turnPlayedAudio = false
+        decideScheduled = false
+    }
+
     private fun appendTranscript(chunk: String) {
         val now = System.currentTimeMillis()
         if (now - lastTranscriptChunkMs > TRANSCRIPT_SPLIT_MS && transcriptBuf.isNotEmpty()) {
@@ -496,6 +598,7 @@ class GeminiLiveService : Service() {
         lastTranscriptChunkMs = now
         transcriptBuf.append(chunk)
         Log.i(TAG, "RX transcript+=${chunk.take(60)}")
+        if (!voiceAllowed()) return
         if (now - lastBannerAtMs >= 400L) {
             lastBannerAtMs = now
             val text = transcriptBuf.toString().trim()
@@ -506,7 +609,11 @@ class GeminiLiveService : Service() {
     private fun flushTranscriptToMemory() {
         val text = transcriptBuf.toString().trim()
         transcriptBuf.setLength(0)
-        if (text.isNotEmpty()) {
+        if (text.isEmpty()) return
+        val isPinnedRemember = SkydiveMemory.extractPinnedFact(text) != null
+        // Muted acknowledgements ("好的/已打开/抱歉") never reach the island or memory,
+        // except explicit "已记住：..." confirmations which must always be saved & briefly shown.
+        if (voiceAllowed() || isPinnedRemember) {
             main.post { overlay?.banner(text) }
             runCatching { SkydiveMemory.recordReply(this, text) }
         }
@@ -890,25 +997,188 @@ class GeminiLiveService : Service() {
         val service = a11y ?: return
         val results = mutableListOf<Triple<String, String, String>>()
         var launchedApp = false
+        var acted = false
         for (c in calls) {
             val msg = when (c.name) {
-                "tap" -> execTap(service, c)
-                "swipe" -> execSwipe(service, c)
-                "type_text" -> execType(c)
-                "press_key" -> execKey(service, c)
+                "list_elements" -> ELEMENTS_PLACEHOLDER
+                "tap_element" -> execTapElement(service, c).also { acted = true }
+                "tap" -> execTap(service, c).also { acted = true }
+                "swipe" -> execSwipe(service, c).also { acted = true }
+                "type_text" -> execType(c).also { acted = true }
+                "press_key" -> execKey(service, c).also { acted = true }
                 "open_app" -> execOpenApp(c).also { if (it.startsWith("opened ")) launchedApp = true }
                 "show_note" -> {
                     val t = c.args.optString("text").trim()
-                    if (t.isNotEmpty()) main.post { overlay?.banner(t) }
+                    if (t.isNotEmpty() && voiceAllowed()) main.post { overlay?.banner(t) }
                     "ok"
                 }
                 else -> "unsupported tool: ${c.name}"
             }
             results += Triple(c.id, c.name, msg)
         }
-        ws?.send(GeminiProtocol.buildToolResponseJson(results))
-        // Immediately wake frame capture so multi-step actions stay fast!
+        // Let the UI settle, then answer with a fresh element list so the next tap targets real elements.
+        val settleMs = when {
+            launchedApp -> 900L
+            acted -> 420L
+            else -> 0L
+        }
+        val needTree = launchedApp || acted || results.any { it.third == ELEMENTS_PLACEHOLDER }
+        worker.postDelayed({
+            if (finished) return@postDelayed
+            val tree = if (needTree) runCatching { buildElementsText() }.getOrDefault("（读取元素失败）") else ""
+            val final = results.map { (id, name, m) ->
+                if (m == ELEMENTS_PLACEHOLDER) Triple(id, name, tree) else Triple(id, name, m)
+            }.toMutableList()
+            if ((launchedApp || acted) && final.isNotEmpty()) {
+                val (i, n, m) = final.last()
+                if (m != tree) final[final.lastIndex] = Triple(i, n, "$m\n当前屏幕元素：\n$tree")
+            }
+            ws?.send(GeminiProtocol.buildToolResponseJson(final))
+        }, settleMs)
         wakeFrameCapture(delayMs = if (launchedApp) 650L else 280L, extendActiveMs = ACTIVE_WINDOW_MS)
+    }
+
+    // --- v1.0.15 accessibility element tree (tap by id, never guess pixels) ---
+
+    private fun nodeLabel(n: AccessibilityNodeInfo, depth: Int = 0): String {
+        val t = n.text?.toString()?.trim().orEmpty()
+        if (t.isNotEmpty() && !(n.isEditable && n.isShowingHintText)) return t
+        val d = n.contentDescription?.toString()?.trim().orEmpty()
+        if (d.isNotEmpty()) return d
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val h = n.hintText?.toString()?.trim().orEmpty()
+            if (h.isNotEmpty()) return "提示:$h"
+        }
+        if (depth < 3) {
+            for (i in 0 until n.childCount) {
+                val ch = n.getChild(i) ?: continue
+                val l = nodeLabel(ch, depth + 1)
+                if (l.isNotEmpty()) return l
+            }
+        }
+        return ""
+    }
+
+    private fun buildElementsText(): String {
+        val service = a11y ?: return GeminiProtocol.formatElements(emptyList())
+        val roots = runCatching {
+            service.windows
+                .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { it.isActive }
+                .mapNotNull { it.root }
+        }.getOrDefault(emptyList()).ifEmpty { listOfNotNull(service.rootInActiveWindow) }
+
+        val sw = screenW.coerceAtLeast(1)
+        val sh = screenH.coerceAtLeast(1)
+        val found = ArrayList<Triple<AccessibilityNodeInfo, Rect, String>>()
+        val interactiveLabels = HashSet<String>()
+        val r = Rect()
+        for (root in roots) {
+            if (root.packageName?.toString() == packageName) continue
+            val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
+            var seen = 0
+            while (queue.isNotEmpty() && seen++ < 900 && found.size < 90) {
+                val n = queue.removeFirst()
+                for (i in 0 until n.childCount) n.getChild(i)?.let(queue::addLast)
+                if (!n.isVisibleToUser) continue
+                n.getBoundsInScreen(r)
+                if (r.width() < 4 || r.height() < 4 || r.right <= 0 || r.bottom <= 0 || r.left >= sw || r.top >= sh) continue
+                val interactive = n.isClickable || n.isLongClickable || n.isEditable || n.isCheckable
+                val label = nodeLabel(n).replace(Regex("\\s+"), " ").take(26)
+                if (!interactive) {
+                    if (label.isEmpty() || label in interactiveLabels) continue
+                    if (n.childCount > 0) continue
+                } else {
+                    if (label.isEmpty() && !n.isEditable && r.width() * r.height() > sw * sh / 3) continue
+                    if (label.isNotEmpty()) interactiveLabels += label
+                }
+                found += Triple(n, Rect(r), label)
+            }
+        }
+        found.sortWith(compareBy({ it.second.centerY() / 24 }, { it.second.centerX() }))
+        val map = HashMap<Int, Elem>()
+        val list = ArrayList<GeminiProtocol.UiElement>()
+        var id = 1
+        for ((n, rect, label) in found) {
+            val cx = rect.exactCenterX().coerceIn(0f, sw - 1f)
+            val cy = rect.exactCenterY().coerceIn(0f, sh - 1f)
+            val flags = buildList {
+                if (n.isEditable) add("可输入")
+                else if (n.isClickable) add("可点")
+                if (n.isLongClickable) add("可长按")
+                if (n.isCheckable) add(if (n.isChecked) "已开" else "未开")
+                if (n.isFocused) add("当前焦点")
+            }.joinToString("/")
+            map[id] = Elem(n, cx, cy, n.isEditable)
+            list += GeminiProtocol.UiElement(
+                id = id,
+                type = GeminiProtocol.typeLabel(n.className?.toString()),
+                label = label.ifEmpty { "无文字" },
+                nx = (cx * 1000f / sw).roundToInt(),
+                ny = (cy * 1000f / sh).roundToInt(),
+                flags = flags,
+            )
+            id++
+        }
+        elements = map
+        return GeminiProtocol.formatElements(list)
+    }
+
+    private fun gestureAt(service: AccessibilityService, x: Float, y: Float, holdMs: Long): Boolean {
+        val stroke = GestureDescription.StrokeDescription(Path().apply { moveTo(x, y) }, 0, holdMs)
+        return service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, main)
+    }
+
+    private fun execTapElement(service: AccessibilityService, c: GeminiProtocol.ToolCallItem): String {
+        if (!canControl()) return "blocked on protected/locked screen"
+        val id = c.args.optInt("id", -1)
+        val longPress = c.args.optBoolean("long_press", false)
+        val el = elements[id] ?: return "unknown element id $id, call list_elements first"
+        main.post {
+            overlay?.movePointer(el.px, el.py, press = true)
+            schedulePointerHide()
+        }
+        var ok = false
+        var how = "gesture"
+        val node = el.node
+        if (node != null && runCatching { node.refresh() }.getOrDefault(false)) {
+            if (el.editable && !longPress) {
+                runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+            }
+            var target: AccessibilityNodeInfo? = node
+            var depth = 0
+            val action = if (longPress) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+            while (target != null && depth < 4) {
+                val can = if (longPress) target.isLongClickable else target.isClickable
+                if (can) {
+                    ok = runCatching { target.performAction(action) }.getOrDefault(false)
+                    how = "node"
+                    break
+                }
+                target = target.parent
+                depth++
+            }
+        }
+        if (!ok) {
+            ok = gestureAt(service, el.px, el.py, if (longPress) 750L else 60L)
+            how = "gesture"
+        }
+        if (ok) {
+            val app = SkydiveMemory.appLabel(this, runCatching { service.rootInActiveWindow?.packageName?.toString() }.getOrNull())
+            runCatching { SkydiveMemory.recordAction(this, "在[$app]${if (longPress) "长按" else "点击"}元素") }
+        }
+        return if (ok) "ok ($how${if (longPress) ", long_press" else ""})" else "tap failed"
+    }
+
+    /** Focuses the first visible editable field when type_text finds no focused input. */
+    private fun focusFirstEditable(): Boolean {
+        runCatching { buildElementsText() }
+        val el = elements.values.firstOrNull { it.editable } ?: return false
+        val node = el.node ?: return false
+        if (!runCatching { node.refresh() }.getOrDefault(false)) return false
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+        return true
     }
 
     private fun execTap(service: AccessibilityService, c: GeminiProtocol.ToolCallItem): String {
@@ -956,13 +1226,21 @@ class GeminiLiveService : Service() {
         if (!canControl()) return "blocked on protected/locked screen"
         val text = c.args.optString("text")
         if (text.isEmpty()) return "empty text"
-        val latch = CountDownLatch(1)
-        var outcome = Outcome.REFUSED
-        main.post {
-            outcome = runCatching { typist?.type(text) ?: Outcome.REFUSED }.getOrDefault(Outcome.REFUSED)
-            latch.countDown()
+        fun attempt(): Outcome {
+            val latch = CountDownLatch(1)
+            var outcome = Outcome.REFUSED
+            main.post {
+                outcome = runCatching { typist?.type(text) ?: Outcome.REFUSED }.getOrDefault(Outcome.REFUSED)
+                latch.countDown()
+            }
+            latch.await(2, TimeUnit.SECONDS)
+            return outcome
         }
-        latch.await(2, TimeUnit.SECONDS)
+        var outcome = attempt()
+        if (outcome != Outcome.DONE && focusFirstEditable()) {
+            Thread.sleep(280L)
+            outcome = attempt()
+        }
         if (outcome == Outcome.DONE) {
             runCatching { SkydiveMemory.recordAction(this, "输入文字(${text.length}字)") }
             return "ok"
@@ -1005,9 +1283,9 @@ class GeminiLiveService : Service() {
         }
         val match = resolved.firstOrNull {
             it.loadLabel(pm).toString().equals(raw, ignoreCase = true)
-        } ?: resolved.firstOrNull {
+        } ?: resolved.filter {
             it.loadLabel(pm).toString().contains(raw, ignoreCase = true)
-        } ?: resolved.firstOrNull {
+        }.minByOrNull { it.loadLabel(pm).toString().length } ?: resolved.firstOrNull {
             it.activityInfo.packageName.equals(raw, ignoreCase = true)
         } ?: return "app not found: $raw"
 
@@ -1032,6 +1310,10 @@ class GeminiLiveService : Service() {
         main.removeCallbacks(hidePointerTask)
         runCatching { flushTranscriptToMemory() }
         runCatching { SkydiveMemory.endSession(this) }
+        resetTurn()
+        userUtter.setLength(0)
+        questionPending = false
+        elements = emptyMap()
         runCatching { ws?.close(1000, "stopped") }
         ws = null
 

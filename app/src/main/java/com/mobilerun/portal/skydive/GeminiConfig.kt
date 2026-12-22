@@ -151,6 +151,12 @@ internal object GeminiConfig {
     fun setQuietMode(context: Context, value: Boolean) =
         prefs(context).edit().putBoolean("quiet_mode", value).apply()
 
+    /** Default true: only play voice when the user actually asked something (or AI must confirm/report failure). */
+    fun speakOnlyWhenAsked(context: Context): Boolean =
+        prefs(context).getBoolean("speak_only_when_asked", true)
+    fun setSpeakOnlyWhenAsked(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean("speak_only_when_asked", value).apply()
+
     /** Default false: start silently ready without unsolicited greeting. */
     fun sendGreeting(context: Context): Boolean =
         prefs(context).getBoolean("send_greeting", false)

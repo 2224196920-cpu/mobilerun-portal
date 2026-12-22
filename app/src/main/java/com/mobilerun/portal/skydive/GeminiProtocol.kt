@@ -53,13 +53,17 @@ internal object GeminiProtocol {
                     "\n1. 问了才答：用户没有直接提问或下达指令时，严禁主动开口；严禁评论屏幕画面变化、聊天消息、通知或灵动岛文字；严禁打招呼或问“还有什么需要吗/需要我继续吗”。" +
                     "\n2. 干活闭嘴：执行 open_app、tap、swipe、type_text、press_key 等工具期间，禁止播报步骤（禁止说“好的我这就去/正在点击/现在打开”），直接连续调工具做完；完成后只用 2 到 6 个字收尾（如“好了”“已打开微信”）。" +
                     "\n3. 极简回答：用户提问时直接给结论，默认 1 句以内（尽量不超过 20 字）；只有用户明确说“详细说”才展开。" +
-                    "\n4. 只有遇到付款、转账、删除数据、输入密码或实在卡住无法继续时，才用极短一句开口确认或告知。",
+                    "\n4. 只有遇到付款、转账、删除数据、输入密码或实在卡住无法继续时，才用极短一句开口确认或告知。" +
+                    "\n5. 用户只是下指令（没有提问）时，做完不要说话，也不要道歉或表态（如“好的我会安静”）。",
             )
         } else {
             append("请用简短、自然、口语化的中文回复，不要长篇大论，不要重复播报操作步骤。")
         }
         append(
-            "\n操作规则：坐标 x/y/x1/y1/x2/y2 必须使用 0 到 1000 的归一化坐标（左上 0,0，右下 1000,1000）。" +
+            "\n操作规则（点准优先）：要点按钮、输入框、联系人、消息等界面元素时，优先用 tap_element(id) 按元素编号点击；" +
+                "元素编号来自 list_elements，或每次操作后工具结果里附带的“当前屏幕元素”列表。长按（如删除消息、弹出菜单）用 tap_element(id, long_press=true)。" +
+                "输入文字直接 type_text，系统会自动聚焦输入框。只有列表里找不到目标时才用 tap 坐标。" +
+                "坐标 x/y/x1/y1/x2/y2 必须使用 0 到 1000 的归一化坐标（左上 0,0，右下 1000,1000）。" +
                 "打开常用 APP 优先直接调用 open_app(name)。" +
                 "用户说“记住……”时回复“已记住：<精简内容>”，本机记忆库会自动置顶保存。" +
                 "严禁读取、输入、复述或记录密码、验证码、银行卡号、身份证号等敏感信息。",
@@ -87,8 +91,26 @@ internal object GeminiProtocol {
         val fns = JSONArray()
         fns.put(
             decl(
+                "list_elements",
+                "列出当前屏幕可点的按钮、输入框、文字及其编号（点之前先看这个，比猜坐标准）",
+                JSONObject(),
+                emptyList(),
+            ),
+        )
+        fns.put(
+            decl(
+                "tap_element",
+                "按 list_elements 返回的编号点击某个界面元素；long_press=true 为长按（删除消息、弹菜单）",
+                JSONObject()
+                    .put("id", numProp("元素编号"))
+                    .put("long_press", JSONObject().put("type", "BOOLEAN").put("description", "是否长按，默认 false")),
+                listOf("id"),
+            ),
+        )
+        fns.put(
+            decl(
                 "tap",
-                "点击或长按屏幕上的位置（使用 0-1000 归一化坐标）",
+                "仅在 list_elements 找不到目标元素时使用的备用坐标点击（0-1000 归一化坐标）",
                 JSONObject()
                     .put("x", numProp("横坐标 0-1000"))
                     .put("y", numProp("纵坐标 0-1000"))
@@ -173,6 +195,7 @@ internal object GeminiProtocol {
         val setup = JSONObject()
             .put("model", model)
             .put("generationConfig", genCfg)
+            .put("inputAudioTranscription", JSONObject())
             .put("outputAudioTranscription", JSONObject())
             .put(
                 "systemInstruction",
@@ -303,6 +326,61 @@ internal object GeminiProtocol {
         }
 
         return if (out.isEmpty()) listOf(ServerEvent.Ignore) else out
+    }
+
+    // --- v1.0.15: speak-only-when-asked classifiers (pure JVM, unit-testable) ---
+
+    private val QUESTION_RE = Regex(
+        "[？?]|吗|呢|什么|啥|几|多少|多久|多大|多远|怎么|怎样|如何|哪|谁|为什么|为啥|" +
+            "是不是|有没有|能不能|可不可以|会不会|对不对|好不好|行不行|告诉我|说一下|说说|讲讲|讲一下|念一下|念给|读一下|读给|" +
+            "看看|看一下|查一下|查查|帮我查|解释|翻译|介绍|建议|意思|总结",
+    )
+    private val NEED_VOICE_RE = Regex(
+        "[？?]|没有(?!问题)|找不到|没找到|无法|失败|不能|不支持|没成功|未成功|请确认|确认一下|确定要|需要你|请你|" +
+            "密码|验证码|付款|支付|转账|权限|锁屏",
+    )
+    private val PROGRESS_RE = Regex("正在|再次|再试|重试|尝试|稍等|马上|这就|我来")
+
+    /** True when the user's utterance expects a spoken answer (question / ask-to-tell). */
+    fun isQuestion(user: String): Boolean = QUESTION_RE.containsMatchIn(user.trim())
+
+    /** True when the AI reply must be heard even for a plain command: it asks back, needs confirmation, or reports a final failure. */
+    fun replyNeedsVoice(out: String, hadTools: Boolean): Boolean {
+        val t = out.trim()
+        if (t.isEmpty()) return false
+        if (!NEED_VOICE_RE.containsMatchIn(t)) return false
+        if (hadTools && PROGRESS_RE.containsMatchIn(t) && !t.contains('？') && !t.contains('?')) return false
+        return true
+    }
+
+    data class UiElement(val id: Int, val type: String, val label: String, val nx: Int, val ny: Int, val flags: String)
+
+    fun typeLabel(className: String?): String {
+        val c = className.orEmpty().substringAfterLast('.')
+        return when {
+            c.contains("EditText") -> "输入框"
+            c.contains("Switch") || c.contains("CheckBox") || c.contains("Toggle") -> "开关"
+            c.contains("ImageButton") || c.contains("ImageView") -> "图标"
+            c.contains("Button") -> "按钮"
+            c.contains("TextView") -> "文字"
+            c.contains("RecyclerView") || c.contains("ListView") || c.contains("ScrollView") -> "列表"
+            c.isEmpty() -> "元素"
+            else -> "区块"
+        }
+    }
+
+    fun formatElements(list: List<UiElement>, maxChars: Int = 2600): String {
+        if (list.isEmpty()) return "（当前屏幕未读到可用元素，可改用坐标 tap）"
+        val sb = StringBuilder()
+        for (e in list) {
+            val line = "#${e.id} ${e.type}「${e.label}」(${e.nx},${e.ny})${if (e.flags.isNotEmpty()) " " + e.flags else ""}\n"
+            if (sb.length + line.length > maxChars) {
+                sb.append("…（其余省略）")
+                break
+            }
+            sb.append(line)
+        }
+        return sb.toString().trimEnd()
     }
 
     fun formatDurationSummary(normX: Double, normY: Double): String =
